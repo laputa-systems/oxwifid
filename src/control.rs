@@ -695,24 +695,17 @@ mod server {
                                 .next()
                                 .and_then(decode_control_hex)
                                 .and_then(|value| value.try_into().ok());
-                            if fields.next().is_some()
-                                || mld.is_none()
-                                || link0.is_none()
-                                || link1.is_none()
-                                || tk.is_none()
-                            {
-                                "FAIL usage: TEST_MLD_PEER <mld> <link0> <link1> <tk-hex>\n"
-                                    .to_string()
-                            } else {
-                                test_mld_peers.push(TestMldPeer {
-                                    mld: mld.expect("validated MLD"),
-                                    links: [
-                                        link0.expect("validated link 0"),
-                                        link1.expect("validated link 1"),
-                                    ],
-                                    tk: tk.expect("validated TK"),
-                                });
-                                "OK test MLD peer queued\n".to_string()
+                            match (fields.next(), mld, link0, link1, tk) {
+                                (None, Some(mld), Some(link0), Some(link1), Some(tk)) => {
+                                    test_mld_peers.push(TestMldPeer {
+                                        mld,
+                                        links: [link0, link1],
+                                        tk,
+                                    });
+                                    "OK test MLD peer queued\n".to_string()
+                                }
+                                _ => "FAIL usage: TEST_MLD_PEER <mld> <link0> <link1> <tk-hex>\n"
+                                    .to_string(),
                             }
                         }
                     }
