@@ -143,6 +143,84 @@ fn disconnect_pair(ap: &mut Ap, station: &mut Client, mac: [u8; 6]) {
 }
 
 #[test]
+fn station_replacement_gets_a_fresh_message_1_replay_counter() {
+    let ap_mac = mac_to_bytes("02:00:00:00:00:00");
+    let sta_mac = mac_to_bytes("02:00:00:00:ab:cd");
+    let mut ap = fixtured_wpa2_ap();
+
+    let message_1_replay = |frames: &[Vec<u8>]| {
+        frames
+            .iter()
+            .map(|frame| parse(frame))
+            .find(|frame| frame.is_eapol())
+            .and_then(|frame| frame.eapol_key_body().and_then(dot11::EapolKey::parse))
+            .map(|key| key.key_replay_counter)
+            .expect("association emits message 1")
+    };
+
+    ap.handle_incoming(&framed(dot11::build_auth_req(&ap_mac, &sta_mac, 0)));
+    let first = ap.handle_incoming(&framed(dot11::build_assoc_req(
+        &ap_mac,
+        &sta_mac,
+        b"turtlenet",
+        16,
+    )));
+    let first_replay = message_1_replay(&first.frames);
+
+    ap.kick(&sta_mac).expect("station exists");
+    ap.test_clear_auth_backoff();
+    ap.handle_incoming(&framed(dot11::build_auth_req(&ap_mac, &sta_mac, 0)));
+    let second = ap.handle_incoming(&framed(dot11::build_assoc_req(
+        &ap_mac,
+        &sta_mac,
+        b"turtlenet",
+        32,
+    )));
+    let second_replay = message_1_replay(&second.frames);
+
+    assert_ne!(first_replay, second_replay);
+}
+
+#[test]
+fn new_authentication_replaces_inflight_message_1_state() {
+    let ap_mac = mac_to_bytes("02:00:00:00:00:00");
+    let sta_mac = mac_to_bytes("02:00:00:00:ab:cd");
+    let mut ap = fixtured_wpa2_ap();
+
+    let message_1_replay = |frames: &[Vec<u8>]| {
+        frames
+            .iter()
+            .map(|frame| parse(frame))
+            .find(|frame| frame.is_eapol())
+            .and_then(|frame| frame.eapol_key_body().and_then(dot11::EapolKey::parse))
+            .map(|key| key.key_replay_counter)
+            .expect("association emits message 1")
+    };
+
+    ap.handle_incoming(&framed(dot11::build_auth_req(&ap_mac, &sta_mac, 0)));
+    let first = ap.handle_incoming(&framed(dot11::build_assoc_req(
+        &ap_mac,
+        &sta_mac,
+        b"turtlenet",
+        16,
+    )));
+    let first_replay = message_1_replay(&first.frames);
+
+    ap.test_clear_auth_backoff();
+    ap.handle_incoming(&framed(dot11::build_auth_req(&ap_mac, &sta_mac, 32)));
+    assert_eq!(ap.pending_removed_stations(), &[sta_mac]);
+    let second = ap.handle_incoming(&framed(dot11::build_assoc_req(
+        &ap_mac,
+        &sta_mac,
+        b"turtlenet",
+        48,
+    )));
+    let second_replay = message_1_replay(&second.frames);
+
+    assert_ne!(first_replay, second_replay);
+}
+
+#[test]
 fn completed_handshake_frames_cannot_reinstall_a_pairwise_key() {
     let ap_mac = mac_to_bytes("02:00:00:00:00:00");
     let sta_mac = mac_to_bytes("02:00:00:00:ab:cd");
@@ -934,6 +1012,26 @@ fn reference_ap_changed_snonce_m2_retry_keeps_both_ptk_candidates() {
 }
 
 #[test]
+fn installed_changed_snonce_candidate_rejects_an_older_message_4() {
+    let sta = mac_to_bytes("02:00:00:00:ab:cd");
+    let snonce1: [u8; 32] = from_hex(vectors()["crypto"]["snonce"].as_str().unwrap())
+        .try_into()
+        .unwrap();
+    let snonce2 = [0x22; 32];
+    let ptk1 = ptk_for_snonce(&snonce1);
+    let ptk2 = ptk_for_snonce(&snonce2);
+    let mut ap = fixtured_wpa2_ap();
+    begin_wpa2(&mut ap);
+    assert_eq!(send_m2(&mut ap, &snonce1, &ptk1[..16]).len(), 1);
+    assert_eq!(send_m2(&mut ap, &snonce2, &ptk2[..16]).len(), 1);
+    ap.confirm_latest_pairwise_key_installed(&sta);
+    send_m4(&mut ap, &ptk1[..16]);
+    assert!(!ap.is_associated(&sta));
+    send_m4(&mut ap, &ptk2[..16]);
+    assert!(ap.is_associated(&sta));
+}
+
+#[test]
 fn encrypted_m4_is_rejected_even_when_key_data_is_validly_wrapped() {
     let snonce: [u8; 32] = from_hex(vectors()["crypto"]["snonce"].as_str().unwrap())
         .try_into()
@@ -1204,6 +1302,7 @@ fn a_second_four_way_does_not_reset_the_packet_number_under_the_old_key() {
         oci: None,
     });
     assert_eq!(ap.handle_incoming(&framed(m2)).frames.len(), 1, "m2 -> m3");
+    assert_eq!(ap.station_pending_pairwise_key(&sta), None);
     assert_eq!(
         ap.station_tk(&sta).expect("still keyed"),
         old_tk,

@@ -5,10 +5,17 @@
 use barely_ap::ap::{Ap, ApEvent, MldLink};
 use barely_ap::client::Client;
 use barely_ap::control::{handle_command_with_station_info, StationControlInfo};
+use barely_ap::crypto;
 use barely_ap::dot11;
 use barely_ap::fakenet::FakeNet;
 use barely_ap::sae::Sae;
 use barely_ap::util::{bytes_to_mac, mac_to_bytes};
+
+fn framed(frame: Vec<u8>) -> Vec<u8> {
+    let mut out = dot11::RADIOTAP_TX.to_vec();
+    out.extend_from_slice(&frame);
+    out
+}
 
 /// Run the AP side for one inbound frame, including the fake-network round-trip.
 fn ap_step(ap: &mut Ap, net: &mut FakeNet, frame: &[u8]) -> Vec<Vec<u8>> {
@@ -423,6 +430,150 @@ fn legacy_sae_station_on_mld_ap_uses_link_address() {
 }
 
 #[test]
+fn legacy_sae_station_on_mld_ap_accepts_pairwise_length_in_message_2() {
+    let ap_link = mac_to_bytes("02:00:00:00:00:00");
+    let ap_mld = mac_to_bytes("02:00:00:11:22:33");
+    let sta_link = mac_to_bytes("02:00:00:00:01:00");
+    let mut ap = Ap::new("turtlenet", "password1234", ap_link, 7);
+    ap.enable_sae();
+    ap.mld = true;
+    ap.mld_mac = ap_mld;
+    ap.set_mld_links(vec![
+        MldLink {
+            link_id: 0,
+            mac: ap_link,
+            channel: 7,
+            width: 20,
+            band6: false,
+        },
+        MldLink {
+            link_id: 1,
+            mac: mac_to_bytes("02:00:00:11:22:34"),
+            channel: 149,
+            width: 80,
+            band6: false,
+        },
+    ]);
+    ap.enable_per_sta_vif();
+
+    let mut sta_sae = Sae::new_h2e(b"turtlenet", b"password1234", None, &sta_link, &ap_link);
+    sta_sae.prepare_commit(None);
+    let commit = dot11::build_sae_auth(
+        &ap_link,
+        &sta_link,
+        &ap_link,
+        0,
+        0,
+        1,
+        dot11::STATUS_SAE_H2E,
+        &sta_sae.write_commit(),
+    );
+    let auth = ap.handle_incoming(&framed(commit));
+    assert_eq!(auth.frames.len(), 2);
+
+    let ap_commit_frame = dot11::strip_radiotap(&auth.frames[0])
+        .and_then(dot11::Dot11::parse)
+        .expect("AP commit frame");
+    let ap_commit = dot11::parse_auth(&ap_commit_frame.body).expect("AP commit");
+    sta_sae
+        .parse_peer_commit(ap_commit.payload)
+        .expect("AP commit parses");
+    sta_sae.process_commit().expect("SAE derives PMK");
+
+    let ap_confirm_frame = dot11::strip_radiotap(&auth.frames[1])
+        .and_then(dot11::Dot11::parse)
+        .expect("AP confirm frame");
+    let ap_confirm = dot11::parse_auth(&ap_confirm_frame.body).expect("AP confirm");
+    sta_sae
+        .check_confirm(ap_confirm.payload)
+        .expect("AP confirm verifies");
+
+    let sta_confirm = sta_sae.write_confirm().expect("station confirm");
+    let confirm = dot11::build_sae_auth(
+        &ap_link,
+        &sta_link,
+        &ap_link,
+        0,
+        0x10,
+        2,
+        dot11::STATUS_SUCCESS,
+        &sta_confirm,
+    );
+    ap.handle_incoming(&framed(confirm));
+
+    let mut station_security = barely_ap::util::from_hex(
+        "30260100000fac040100000fac040100000fac08cc000100ff4e088dd6b4f86dc71c58b159c197bc",
+    );
+    station_security.extend_from_slice(&dot11::RSNXE_H2E);
+    let default_security = dot11::security_tail(dot11::SecurityMode::Wpa3Sae);
+    let mut assoc = dot11::build_assoc_req_sae(&ap_link, &sta_link, b"turtlenet", 0x20);
+    assoc.truncate(assoc.len() - default_security.len());
+    assoc.extend_from_slice(&station_security);
+    let assoc = ap.handle_incoming(&framed(assoc));
+    assert_eq!(assoc.frames.len(), 2);
+    let m1_frame = dot11::strip_radiotap(&assoc.frames[1])
+        .and_then(dot11::Dot11::parse)
+        .expect("message 1 frame");
+    let m1 = dot11::EapolKey::parse(m1_frame.eapol_key_body().expect("message 1 body"))
+        .expect("message 1");
+
+    let pmk: [u8; 32] = sta_sae.pmk.as_slice().try_into().expect("SAE PMK");
+    let snonce = [0x5a; 32];
+    let mut ptk =
+        crypto::derive_ptk_sha256_len(&pmk, &ap_link, &sta_link, &m1.key_nonce, &snonce, 48);
+    let invalid_m2 = dot11::build_eapol_m2_for_key_length(
+        dot11::EapolM2Params {
+            bssid: &ap_link,
+            sta: &sta_link,
+            snonce: &snonce,
+            kck: &ptk[..16],
+            supp_rsn: &station_security,
+            replay_counter: m1.key_replay_counter,
+            sc: 0x30,
+            mic: dot11::KeyMic::AesCmac,
+            oci: None,
+        },
+        15,
+    );
+    assert!(ap.handle_incoming(&framed(invalid_m2)).frames.is_empty());
+    assert!(ap.drain_key_install_stations().is_empty());
+
+    let m2 = dot11::build_eapol_m2_for_key_length(
+        dot11::EapolM2Params {
+            bssid: &ap_link,
+            sta: &sta_link,
+            snonce: &snonce,
+            kck: &ptk[..16],
+            supp_rsn: &station_security,
+            replay_counter: m1.key_replay_counter,
+            sc: 0x30,
+            mic: dot11::KeyMic::AesCmac,
+            oci: None,
+        },
+        16,
+    );
+    let m3 = ap.handle_incoming(&framed(m2));
+    assert_eq!(m3.frames.len(), 1);
+
+    let m3_frame = dot11::strip_radiotap(&m3.frames[0])
+        .and_then(dot11::Dot11::parse)
+        .expect("message 3 frame");
+    let m3_key = dot11::EapolKey::parse(m3_frame.eapol_key_body().expect("message 3 body"))
+        .expect("message 3");
+    let m4 = dot11::build_eapol_m4(
+        &ap_link,
+        &sta_link,
+        &ptk[..16],
+        m3_key.key_replay_counter,
+        0x40,
+        dot11::KeyMic::AesCmac,
+    );
+    ap.handle_incoming(&framed(m4));
+    ptk.fill(0);
+    assert!(ap.is_associated(&sta_link));
+}
+
+#[test]
 fn mld_ap_sae_uses_sta_mld_from_auth_element() {
     let ap_link = mac_to_bytes("02:00:00:00:00:00");
     let ap_mld = mac_to_bytes("02:00:00:11:22:33");
@@ -553,6 +704,39 @@ fn mld_sae_uses_identity_learned_from_prior_pmksa_assoc_attempt() {
     sta_sae
         .check_confirm(ap_confirm.payload)
         .expect("AP confirm verifies with the retained MLD identity");
+
+    let sta_confirm = sta_sae.write_confirm().expect("station confirm");
+    let confirm = dot11::build_sae_auth(
+        &ap_link,
+        &sta_air,
+        &ap_link,
+        0,
+        0x10,
+        2,
+        dot11::STATUS_SUCCESS,
+        &sta_confirm,
+    );
+    let mut framed_confirm = dot11::RADIOTAP_TX.to_vec();
+    framed_confirm.extend_from_slice(&confirm);
+    ap.handle_incoming(&framed_confirm);
+
+    // Status 53 instructed the peer to discard its stale PMKSA. The fresh SAE
+    // exchange above can finish inside the normal association backoff window;
+    // its immediately following valid association must not be suppressed by
+    // the rejected cached attempt's timestamp.
+    let link1 = mac_to_bytes("02:00:00:00:01:01");
+    let link_info = dot11::per_sta_profile(1, &link1, &[0x30, 0x04]);
+    let mut assoc = dot11::build_assoc_req_sae(&ap_link, &sta_air, b"turtlenet", 0x20);
+    assoc.extend_from_slice(&dot11::multi_link_ap_basic(&sta_mld, 0, 0, 1, &link_info));
+    let mut framed_assoc = dot11::RADIOTAP_TX.to_vec();
+    framed_assoc.extend_from_slice(&assoc);
+    let associated = ap.handle_incoming(&framed_assoc);
+    assert!(!associated.frames.is_empty());
+    assert_eq!(
+        assoc_status(&associated.frames[0]),
+        dot11::STATUS_SUCCESS,
+        "full SAE fallback must associate immediately after stale-PMKID status 53"
+    );
 }
 
 #[test]
@@ -655,6 +839,76 @@ fn mld_sae_userspace_data_uses_mld_ccmp_addresses() {
         "SPR connect event uses the stable MLD identity"
     );
 
+    // A non-MLD peer can forge an ordinary Authentication frame using an
+    // established MLD's MLD address or partner-link address. Both transports
+    // must resolve those aliases to the existing association before dispatch:
+    // PMF then challenges the live station instead of creating a second record
+    // or resetting its PTK/association state.
+    let established_tk = ap.station_tk(&sta_link0).expect("established PTK");
+    for alias in [sta_mld, sta_link1] {
+        ap.test_clear_auth_backoff();
+        let contested = ap.handle_incoming(&framed(dot11::build_auth_req(&ap_link0, &alias, 0)));
+        assert!(ap.is_associated(&sta_link0));
+        assert_eq!(ap.station_tk(&sta_link0), Some(established_tk));
+        assert_eq!(ap.station_macs(), vec![sta_link0]);
+        assert_eq!(contested.frames.len(), 1, "one SA Query for {alias:02x?}");
+        assert_eq!(
+            dot11::strip_radiotap(&contested.frames[0])
+                .and_then(dot11::Dot11::parse)
+                .expect("SA Query parses")
+                .subtype(),
+            dot11::SUBTYPE_ACTION,
+        );
+    }
+
+    ap.test_clear_auth_backoff();
+    ap.handle_incoming(&framed(dot11::build_sae_auth(
+        &ap_link0,
+        &sta_mld,
+        &ap_link0,
+        0,
+        0,
+        1,
+        dot11::STATUS_SAE_H2E,
+        &[0x11; 2 + 3 * 32],
+    )));
+    assert!(ap.is_associated(&sta_link0));
+    assert_eq!(ap.station_tk(&sta_link0), Some(established_tk));
+    assert_eq!(ap.station_macs(), vec![sta_link0]);
+
+    // Nor may a different link-addressed peer claim the live station's MLD
+    // identity in its Authentication MLE. Association-time rejection is too
+    // late: publishing the duplicate during SAE would already make alias
+    // lookups ambiguous and could black-hole the live station's downlink.
+    let attacker = mac_to_bytes("02:00:00:00:77:01");
+    let mut claimed_commit = 19u16.to_le_bytes().to_vec();
+    claimed_commit.extend_from_slice(&[0x11; 3 * 32]);
+    claimed_commit.extend_from_slice(&dot11::multi_link_auth(&sta_mld));
+    ap.handle_incoming(&framed(dot11::build_sae_auth(
+        &ap_link0,
+        &attacker,
+        &ap_link0,
+        0,
+        0,
+        1,
+        dot11::STATUS_SAE_H2E,
+        &claimed_commit,
+    )));
+    assert_eq!(ap.station_macs(), vec![sta_link0]);
+    assert_eq!(ap.station_link_for_peer(&sta_mld), Some(sta_link0));
+
+    // Ethernet delivery uses the same owner resolution. The bridge may learn
+    // an MLD identity rather than the association-link MAC; that still maps to
+    // the installed pairwise key instead of disappearing as an unknown unicast.
+    let alias_downlink = [
+        sta_mld.as_slice(),
+        [0x02, 0, 0, 0, 0, 0x99].as_slice(),
+        [0x08, 0x00].as_slice(),
+        [0x42; 40].as_slice(),
+    ]
+    .concat();
+    assert_eq!(ap.deliver_to_station(&alias_downlink).len(), 1);
+
     let ping = sta.build_ping(&ap_link0, [10, 10, 10, 2], [10, 10, 10, 1], 0);
     let ping_frame = sta.encrypt_uplink(&ping).expect("MLD uplink encrypts");
     let replies = ap_step(&mut ap, &mut net, &ping_frame);
@@ -692,7 +946,7 @@ fn mld_sae_userspace_data_uses_mld_ccmp_addresses() {
     deauth_to_ap.extend_from_slice(&dot11::build_ccmp_mgmt_sec(
         dot11::SUBTYPE_DEAUTH,
         &ap_link0,
-        &sta_link0,
+        &sta_link1,
         &ap_link0,
         Some((ap_mld, sta_mld, ap_mld)),
         0,
@@ -713,6 +967,143 @@ fn mld_sae_userspace_data_uses_mld_ccmp_addresses() {
             reason: 3,
         }),
         "SPR disconnect event uses the stable MLD identity and client reason"
+    );
+}
+
+#[test]
+fn mld_pmksa_fast_reconnect_retains_mld_identity_and_skips_sae() {
+    let ap_link0 = mac_to_bytes("02:00:00:00:10:01");
+    let ap_mld = mac_to_bytes("02:00:00:00:10:00");
+    let sta_link0 = mac_to_bytes("02:00:00:00:60:01");
+    let sta_mld = mac_to_bytes("02:00:00:00:60:00");
+    let sta_link1 = mac_to_bytes("02:00:00:00:60:11");
+
+    let mut ap = mld_ap_for_tests();
+    ap.enable_sae();
+    let mut net = FakeNet::new(ap_link0, [10, 10, 10, 1]);
+    let mut sta = Client::new("turtlenet", "password1234", sta_link0);
+    sta.enable_sae();
+    sta.enable_mld(sta_mld, sta_link1, ap_mld);
+    drive(&mut ap, &mut net, &mut sta);
+    assert_eq!(sta.connected, 4, "initial MLD SAE association");
+    assert_eq!(ap.pmksa_len(), 1, "initial SAE caches one PMKSA");
+
+    let deauth = ap.kick(&sta_link0).expect("AP protects MLD deauth");
+    sta.handle_incoming(&deauth);
+    assert_eq!(sta.connected, 0);
+    assert!(!ap.is_associated(&sta_link0));
+
+    let mut to_client = vec![ap.beacon_frame()];
+    let mut to_ap = Vec::new();
+    let mut saw_pmksa_assoc = false;
+    let mut offered_pmkid = None;
+    let mut saw_sae = false;
+    let mut rounds = 0;
+    while sta.connected < 4 && rounds < 50 {
+        rounds += 1;
+        for frame in to_client.drain(..) {
+            to_ap.extend(sta.handle_incoming(&frame).frames);
+        }
+        let mut next = Vec::new();
+        for frame in to_ap.drain(..) {
+            let parsed = dot11::strip_radiotap(&frame).and_then(dot11::Dot11::parse);
+            if let Some(parsed) = parsed {
+                if parsed.frame_type() == dot11::TYPE_MGMT
+                    && parsed.subtype() == dot11::SUBTYPE_AUTH
+                    && dot11::parse_auth(&parsed.body)
+                        .is_some_and(|auth| auth.algo == dot11::AUTH_ALG_SAE)
+                {
+                    saw_sae = true;
+                }
+                if parsed.frame_type() == dot11::TYPE_MGMT
+                    && parsed.subtype() == dot11::SUBTYPE_ASSOC_REQ
+                {
+                    let ies = parsed.body.get(4..).unwrap_or_default();
+                    let pmkids = dot11::find_ie_strict(ies, 48)
+                        .ok()
+                        .flatten()
+                        .and_then(dot11::parse_rsn_pmkids)
+                        .unwrap_or_default();
+                    if !pmkids.is_empty() {
+                        saw_pmksa_assoc = true;
+                        offered_pmkid = pmkids.first().copied();
+                        assert_eq!(
+                            dot11::parse_mld_mac(ies),
+                            Some(sta_mld),
+                            "cached association must retain the non-AP MLD identity"
+                        );
+                    }
+                }
+            }
+            next.extend(ap_step(&mut ap, &mut net, &frame));
+        }
+        to_client = next;
+    }
+
+    assert_eq!(
+        sta.connected, 4,
+        "MLD PMKSA reconnect must complete (rounds={rounds})"
+    );
+    assert!(saw_pmksa_assoc, "client must offer its cached PMKID");
+    assert!(!saw_sae, "valid MLD PMKSA reconnect must skip full SAE");
+    assert_eq!(ap.station_mld_mac(&sta_link0), Some(sta_mld));
+
+    // A PMKID is only valid for the stable station identity that established
+    // it. Reusing an observed PMKID from another non-AP MLD must not recover
+    // the cached PMK.
+    ap.kick(&sta_link0).expect("remove reconnected station");
+    let other_link = mac_to_bytes("02:00:00:00:70:01");
+    let other_mld = mac_to_bytes("02:00:00:00:70:00");
+    open_auth(&mut ap, other_link);
+    let replay = ap.handle_incoming(&mld_assoc_req_pmkid(
+        other_link,
+        other_mld,
+        &[(1, mac_to_bytes("02:00:00:00:70:11"))],
+        &offered_pmkid.expect("captured cached PMKID"),
+    ));
+    assert_eq!(
+        assoc_status(&replay.frames[0]),
+        dot11::STATUS_INVALID_PMKID,
+        "PMKSA cache entries must be isolated by non-AP MLD identity"
+    );
+}
+
+#[test]
+fn mld_pmksa_cache_is_scoped_to_ap_mld_across_link_bssids() {
+    let ap_link0 = mac_to_bytes("02:00:00:00:10:01");
+    let ap_mld = mac_to_bytes("02:00:00:00:10:00");
+    let sta_link0 = mac_to_bytes("02:00:00:00:80:01");
+    let sta_mld = mac_to_bytes("02:00:00:00:80:00");
+    let sta_link1 = mac_to_bytes("02:00:00:00:80:11");
+
+    let mut ap = mld_ap_for_tests();
+    ap.enable_sae();
+    let mut net = FakeNet::new(ap_link0, [10, 10, 10, 1]);
+    let mut sta = Client::new("turtlenet", "password1234", sta_link0);
+    sta.enable_sae();
+    sta.enable_mld(sta_mld, sta_link1, ap_mld);
+    drive(&mut ap, &mut net, &mut sta);
+    assert_eq!(sta.connected, 4);
+
+    let deauth = ap.kick(&sta_link0).expect("AP protects MLD deauth");
+    sta.handle_incoming(&deauth);
+    let link1 = ap
+        .active_mld_links()
+        .into_iter()
+        .find(|link| link.link_id == 1)
+        .expect("configured partner link");
+    let out = sta.handle_incoming(&ap.beacon_frame_unprotected_for_link(&link1));
+    let auth_algo = out
+        .frames
+        .first()
+        .and_then(|frame| dot11::strip_radiotap(frame))
+        .and_then(dot11::Dot11::parse)
+        .and_then(|frame| dot11::parse_auth(&frame.body).map(|auth| auth.algo))
+        .expect("client replies to partner-link beacon with authentication");
+    assert_eq!(
+        auth_algo,
+        dot11::AUTH_ALG_OPEN,
+        "a PMKSA cached for the AP MLD must be reusable from either affiliated BSSID"
     );
 }
 

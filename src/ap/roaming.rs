@@ -16,12 +16,15 @@ impl Ap {
 
     /// The session TK for a station (test/inspection helper).
     pub fn station_tk(&self, sta: &[u8; 6]) -> Option<[u8; 16]> {
-        self.stations.get(sta).map(|s| s.tk)
+        self.stations
+            .get(sta)
+            .filter(|s| s.associated)
+            .map(|s| s.tk)
     }
 
     /// Full negotiated pairwise key for Linux nl80211 installation.
     pub fn station_pairwise_key(&self, sta: &[u8; 6]) -> Option<&[u8]> {
-        self.stations.get(sta).map(|s| {
+        self.stations.get(sta).filter(|s| s.associated).map(|s| {
             let key_len = s.pairwise_cipher.key_len();
             &s.pairwise_tk[..key_len]
         })
@@ -32,8 +35,22 @@ impl Ap {
     /// the controlled port until M4 authenticates one of the candidates.
     pub fn station_pending_pairwise_key(&self, sta: &[u8; 6]) -> Option<&[u8]> {
         let s = self.stations.get(sta)?;
+        if s.associated || !s.awaiting_m4 {
+            return None;
+        }
         let candidate = s.ptk_candidates.last()?;
         Some(&candidate.tk[..s.pairwise_cipher.key_len()])
+    }
+
+    pub fn confirm_latest_pairwise_key_installed(&mut self, sta: &[u8; 6]) {
+        let Some(s) = self.stations.get_mut(sta) else {
+            return;
+        };
+        if s.ptk_candidates.len() > 1 {
+            let candidate = s.ptk_candidates.pop().expect("candidate exists");
+            s.ptk_candidates.clear();
+            s.ptk_candidates.push(candidate);
+        }
     }
 
     /// 802.11v: send a (CCMP-protected) BSS Transition Management request, e.g.

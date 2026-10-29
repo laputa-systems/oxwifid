@@ -172,8 +172,15 @@ pub(super) fn start_radio(
     }
     // Registration is owned by this socket for its entire lifetime. Complete it
     // once, before START_AP, then hand the socket to the receive-only radio loop.
-    let wdev = nl_get_interface_wdev(&mut sock, family_id, ifindex)?;
+    let (wdev, wiphy) = nl_get_interface_wdev(&mut sock, family_id, ifindex)?;
     nl_register_ap_frames(&mut sock, family_id, wdev)?;
+    // reference AP's nl80211_mgmt_subscribe_ap() registers for spurious class-3
+    // frames on the same socket. Without it, a client that survived a restart
+    // keeps transmitting into mac80211's drop path and never learns that its
+    // association is gone. Best-effort, as in the reference AP.
+    if let Err(e) = nl_register_unexpected_frames(&mut sock, family_id, ifindex) {
+        eprintln!("netlink AP: class-3 frame notification registration failed: {e}");
+    }
     // AUTH_TYPE for START_AP must stay OPEN_SYSTEM for every mode here: barely-ap
     // runs the SAE/OWE exchange in *userspace* (the kernel hands auth frames up via
     // REGISTER_FRAME), so it never offloads SAE to the driver. Passing
@@ -286,6 +293,7 @@ pub(super) fn start_radio(
                     &mut sock,
                     family_id,
                     ifindex,
+                    wiphy,
                     link_freq,
                     link_chan_width,
                     link_center_freq1,
@@ -440,12 +448,11 @@ pub(super) fn start_radio(
         );
     }
     // MLD per-link routing: each affiliated link's (BSSID, freq), and the
-    // client->link_id route learned from received frames. The core `Ap` runs a
-    // single-address (canonical `bssid`) state machine; we translate the wire
-    // MPDU addresses at this netlink boundary — incoming link-BSSID -> canonical
-    // on RX, canonical -> the client's link-BSSID on TX — and send each response
-    // on the link the client is actually using. SAE/4-way crypto is unaffected
-    // (it keys off the MLD MAC addresses, not the MPDU addresses).
+    // client->link_id route learned from received frames. The core `Ap` owns
+    // peer-address canonicalization for every transport. This boundary only
+    // translates AP link BSSIDs to/from its canonical `bssid` and sends each
+    // response on the link the client is actually using. SAE/4-way crypto is
+    // unaffected (it keys off MLD MAC addresses, not MPDU link addresses).
     let links: HashMap<u8, ([u8; 6], u32)> = mld_links
         .iter()
         .map(|l| {
@@ -465,6 +472,7 @@ pub(super) fn start_radio(
     let topology = RadioTopology {
         ifindex,
         wdev,
+        wiphy,
         channel,
         frequency: freq,
         dfs_offload: wiphy_caps_by_link

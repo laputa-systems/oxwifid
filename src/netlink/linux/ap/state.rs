@@ -1,6 +1,7 @@
 use super::*;
 
 use std::collections::{HashMap, HashSet};
+use zeroize::Zeroize;
 
 pub(super) type Mac = [u8; 6];
 pub(super) type LinkId = Option<u8>;
@@ -28,6 +29,15 @@ pub(super) struct KernelStation {
     pub(super) kernel_address: Option<Mac>,
     pub(super) pairwise_key: Option<Vec<u8>>,
     pub(super) phase: KernelStationPhase,
+    pub(super) total_flags: u32,
+}
+
+impl Drop for KernelStation {
+    fn drop(&mut self) {
+        if let Some(key) = self.pairwise_key.as_mut() {
+            key.zeroize();
+        }
+    }
 }
 
 pub(super) struct StationRegistry {
@@ -60,6 +70,7 @@ impl StationRegistry {
                 kernel_address: Some(kernel_address),
                 pairwise_key: None,
                 phase: KernelStationPhase::Unassociated,
+                total_flags: 0,
             },
         );
     }
@@ -71,6 +82,7 @@ impl StationRegistry {
                 kernel_address: Some(kernel_address),
                 pairwise_key: None,
                 phase: KernelStationPhase::Associated,
+                total_flags: 0,
             },
         );
     }
@@ -105,14 +117,18 @@ impl StationRegistry {
             .is_some_and(|peer| peer.phase == KernelStationPhase::Retiring)
     }
 
-    pub(super) fn mark_authorized(&mut self, mac: &Mac) {
+    pub(super) fn mark_authorized(&mut self, mac: &Mac, total_flags: u32) {
         if let Some(peer) = self.peers.get_mut(mac) {
             peer.phase = KernelStationPhase::Authorized;
+            peer.total_flags = total_flags;
         }
     }
 
     pub(super) fn set_pairwise_key(&mut self, mac: &Mac, key: Vec<u8>) {
         if let Some(peer) = self.peers.get_mut(mac) {
+            if let Some(old) = peer.pairwise_key.as_mut() {
+                old.zeroize();
+            }
             peer.pairwise_key = Some(key);
         }
     }
@@ -123,6 +139,10 @@ impl StationRegistry {
 
     pub(super) fn kernel_address(&self, mac: &Mac) -> Option<Mac> {
         self.peers.get(mac)?.kernel_address
+    }
+
+    pub(super) fn total_flags(&self, mac: &Mac) -> Option<u32> {
+        Some(self.peers.get(mac)?.total_flags)
     }
 
     pub(super) fn owner_for_kernel_address(&self, address: &Mac) -> Option<Mac> {
@@ -151,6 +171,7 @@ impl StationRegistry {
                 kernel_address: None,
                 pairwise_key: None,
                 phase: KernelStationPhase::Retiring,
+                total_flags: 0,
             });
         self.key_install_pending.remove(&mac);
         self.key_pending.remove(&mac);
@@ -163,7 +184,11 @@ impl StationRegistry {
     pub(super) fn clear_kernel_publication(&mut self, mac: &Mac) {
         if let Some(peer) = self.peers.get_mut(mac) {
             peer.kernel_address = None;
+            if let Some(key) = peer.pairwise_key.as_mut() {
+                key.zeroize();
+            }
             peer.pairwise_key = None;
+            peer.total_flags = 0;
         }
     }
 
@@ -233,6 +258,7 @@ impl GroupKeyStore {
 pub(super) struct RadioTopology {
     pub(super) ifindex: u32,
     pub(super) wdev: u64,
+    pub(super) wiphy: Option<u32>,
     pub(super) channel: u8,
     pub(super) frequency: u32,
     pub(super) dfs_offload: bool,
@@ -243,7 +269,30 @@ pub(super) struct RadioTopology {
     pub(super) capabilities: HashMap<u8, WiphyCapabilities>,
 }
 
+/// Size at which `station_links` drops routes nobody owns any more.
+const STATION_LINKS_PRUNE_AT: usize = 256;
+
 impl RadioTopology {
+    /// Forget routes for addresses that `owned` no longer recognizes.
+    ///
+    /// A route is learned from every client that authenticates, including
+    /// ones that never finish. Pruning before a new route is recorded keeps the
+    /// map bounded by live stations; a dropped route is relearned from the
+    /// client's next Authentication or (Re)Association Request.
+    pub(super) fn prune_station_links(&mut self, owned: impl Fn(&Mac) -> bool) {
+        if self.station_links.len() >= STATION_LINKS_PRUNE_AT {
+            self.station_links.retain(|mac, _| owned(mac));
+        }
+    }
+
+    /// Route a reply on the link its request arrived on, without making that
+    /// link the destination's persistent route.
+    pub(super) fn route_on_link(&self, link_id: u8) -> Option<(u32, Option<u8>)> {
+        self.links
+            .get(&link_id)
+            .map(|(_, frequency)| (*frequency, Some(link_id)))
+    }
+
     pub(super) fn route(&self, ap: &crate::ap::Ap, destination: &Mac) -> (u32, Option<u8>) {
         if !ap.mld {
             return (self.frequency, None);
@@ -303,4 +352,6 @@ pub(super) struct RadioRuntime {
     pub(super) notifier: Option<crate::spr::SprNotifier>,
     pub(super) bssid: Mac,
     pub(super) event_buffer: Vec<u8>,
+    /// When each address last received a class-3 Deauthentication.
+    pub(super) class3_deauths: HashMap<Mac, Instant>,
 }

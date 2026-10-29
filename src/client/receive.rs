@@ -119,6 +119,19 @@ impl Client {
         let Some(frame) = dot11::Dot11::parse(body) else {
             return out;
         };
+        if std::env::var_os("RUSTAP_CLIENT_RX_DEBUG").is_some() && frame.is_eapol() {
+            let key = frame.eapol_key_body().and_then(dot11::EapolKey::parse);
+            eprintln!(
+                "client RX EAPOL connected={} from_ds={} a1={} a2={} a3={} selected={} valid_m1={}",
+                self.connected,
+                frame.from_ds(),
+                crate::util::bytes_to_mac(&frame.addr1),
+                crate::util::bytes_to_mac(&frame.addr2),
+                crate::util::bytes_to_mac(&frame.addr3),
+                self.is_from_selected_ap(&frame),
+                key.as_ref().is_some_and(|key| self.valid_m1(key)),
+            );
+        }
         if frame.addr2 == self.mac {
             return out; // ignore our own frames
         }
@@ -177,8 +190,9 @@ impl Client {
             }
             // PMKSA caching fast reconnect: if we have a cached PMKSA for this
             // BSS, do open-system auth and restore the cached PMK (no SAE).
-            if let Some((cbssid, _pmkid, pmk)) = self.cached_pmksa {
-                if cbssid == bssid {
+            if let Some((cached_ap, _pmkid, pmk)) = self.cached_pmksa {
+                let ap_identity = self.ap_mld_mac.unwrap_or(bssid);
+                if cached_ap == ap_identity {
                     self.set_sae_pmk(Some(pmk));
                     self.pmksa_reconnect = true;
                     let sc = self.next_sc();
@@ -229,9 +243,39 @@ impl Client {
             let ssid = self.ssid.clone();
             if self.pmksa_reconnect {
                 if let Some((_, pmkid, _)) = self.cached_pmksa {
-                    out.tx(self.with_wmm(dot11::build_assoc_req_pmkid(
-                        &bssid, &self.mac, &ssid, &pmkid, sc,
-                    )));
+                    if let Some(mld) = self.mld_mac {
+                        if let Some(link1) = self.link1_mac {
+                            out.tx(dot11::build_assoc_req_mld_pmkid_for_cipher(
+                                &bssid,
+                                &self.mac,
+                                &mld,
+                                &link1,
+                                &ssid,
+                                &pmkid,
+                                sc,
+                                self.pairwise_cipher,
+                            ));
+                        } else {
+                            out.tx(dot11::build_assoc_req_mld_single_pmkid_for_cipher(
+                                &bssid,
+                                &self.mac,
+                                &mld,
+                                &ssid,
+                                &pmkid,
+                                sc,
+                                self.pairwise_cipher,
+                            ));
+                        }
+                    } else {
+                        out.tx(self.with_wmm(dot11::build_assoc_req_pmkid_for_cipher(
+                            &bssid,
+                            &self.mac,
+                            &ssid,
+                            &pmkid,
+                            sc,
+                            self.pairwise_cipher,
+                        )));
+                    }
                     return out;
                 }
             }
@@ -246,10 +290,16 @@ impl Client {
                 )));
                 return out;
             }
-            if let (Some(mld), Some(l1)) = (self.mld_mac, self.link1_mac) {
-                out.tx(dot11::build_assoc_req_mld(
-                    &bssid, &self.mac, &mld, &l1, &ssid, sc,
-                ));
+            if let Some(mld) = self.mld_mac {
+                if let Some(l1) = self.link1_mac {
+                    out.tx(dot11::build_assoc_req_mld(
+                        &bssid, &self.mac, &mld, &l1, &ssid, sc,
+                    ));
+                } else {
+                    out.tx(dot11::build_assoc_req_mld_single(
+                        &bssid, &self.mac, &mld, &ssid, sc,
+                    ));
+                }
             } else if self.psk_sha256 {
                 out.tx(self.with_wmm(dot11::build_assoc_req_psk_sha256_for_cipher(
                     &bssid,
@@ -327,7 +377,13 @@ impl Client {
 
         // EAPOL key frames from the AP
         if self.connected > 1 && frame.is_eapol() {
-            if !frame.from_ds() || frame.addr1 != self.mac || !self.is_from_selected_ap(&frame) {
+            // Real nl80211 MLO APs can put the STA MLD address in addr1 for
+            // control-port EAPOL even though authentication/association used
+            // the per-link address.  Accept either identity; the EAPOL MIC
+            // still authenticates the handshake and binds it to the MLD PTK.
+            let addressed_to_us =
+                frame.addr1 == self.mac || self.mld_mac.is_some_and(|mld| frame.addr1 == mld);
+            if !frame.from_ds() || !addressed_to_us || !self.is_from_selected_ap(&frame) {
                 return out;
             }
             let (Some(eapol), Some(ek)) = (
@@ -351,7 +407,9 @@ impl Client {
             }
             let key_id = frame.ccmp_key_id();
             let group_ra = frame.addr1[0] & 0x01 != 0; // multicast/broadcast RA
-            if !group_ra && frame.addr1 != self.mac {
+            let addressed_to_us =
+                frame.addr1 == self.mac || self.mld_mac.is_some_and(|mld| frame.addr1 == mld);
+            if !group_ra && !addressed_to_us {
                 return out;
             }
             // The GTK (a group key, key id 1/2) may only decrypt group-addressed

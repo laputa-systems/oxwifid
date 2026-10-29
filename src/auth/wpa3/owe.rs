@@ -94,10 +94,18 @@ pub fn build_assoc_req_owe(
 /// A WPA3-SAE RSN element carrying a cached PMKID, for PMKSA-caching fast
 /// reconnect.
 pub fn rsn_with_pmkid(pmkid: &[u8; 16]) -> Vec<u8> {
+    rsn_with_pmkid_for_cipher(pmkid, DataCipher::Ccmp128)
+}
+
+/// WPA3-SAE RSN element carrying a cached PMKID and selecting an explicit
+/// pairwise cipher. PMKSA reconnect must repeat the cipher negotiated by the
+/// original association; falling back to CCMP-128 makes a cached reconnect
+/// fail against a CCMP-256-only BSS before the AP can even check the PMKID.
+pub fn rsn_with_pmkid_for_cipher(pmkid: &[u8; 16], cipher: DataCipher) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&[0x01, 0x00]); // version
     body.extend_from_slice(&[0x00, 0x0f, 0xac, 0x04]); // group: CCMP
-    body.extend_from_slice(&[0x01, 0x00, 0x00, 0x0f, 0xac, 0x04]); // 1 pairwise: CCMP
+    body.extend_from_slice(&[0x01, 0x00, 0x00, 0x0f, 0xac, cipher.suite_type()]);
     body.extend_from_slice(&[0x01, 0x00, 0x00, 0x0f, 0xac, 0x08]); // 1 AKM: SAE
     body.extend_from_slice(&[0xc0, 0x00]); // RSN caps: MFPR|MFPC
     body.extend_from_slice(&[0x01, 0x00]); // PMKID count = 1
@@ -114,12 +122,24 @@ pub fn build_assoc_req_pmkid(
     pmkid: &[u8; 16],
     sc: u16,
 ) -> Vec<u8> {
+    build_assoc_req_pmkid_for_cipher(bssid, sta, ssid, pmkid, sc, DataCipher::Ccmp128)
+}
+
+/// Cached-PMKSA association request selecting an explicit pairwise cipher.
+pub fn build_assoc_req_pmkid_for_cipher(
+    bssid: &[u8; 6],
+    sta: &[u8; 6],
+    ssid: &[u8],
+    pmkid: &[u8; 16],
+    sc: u16,
+    cipher: DataCipher,
+) -> Vec<u8> {
     let mut v = dot11_header(TYPE_MGMT, SUBTYPE_ASSOC_REQ, 0, bssid, sta, bssid, sc);
     v.extend_from_slice(&CAP_3101);
     v.extend_from_slice(&STA_LISTEN_INTERVAL.to_le_bytes());
     v.extend_from_slice(&ie(0, ssid));
     v.extend_from_slice(&ie(1, &[0x0c]));
-    v.extend_from_slice(&rsn_with_pmkid(pmkid));
+    v.extend_from_slice(&rsn_with_pmkid_for_cipher(pmkid, cipher));
     v.extend_from_slice(&RSNXE_H2E);
     v
 }

@@ -30,6 +30,40 @@ pub struct StationTelemetry {
     pub rx_rate_info: Option<u32>,
 }
 
+/// Frames produced while servicing the local control socket. Ordinary frames
+/// are routed through the AP state machine; test management frames retain an
+/// explicit MLD link id so the Linux backend can select the corresponding
+/// hardware TX context without retuning the radio.
+#[cfg(unix)]
+pub struct ControlServiceOutput {
+    pub frames: Vec<Vec<u8>>,
+    pub test_mgmt: Vec<(u8, Vec<u8>)>,
+    pub test_mld_peers: Vec<TestMldPeer>,
+}
+
+#[cfg(unix)]
+pub struct TestMldPeer {
+    pub mld: [u8; 6],
+    pub links: [[u8; 6]; 2],
+    pub tk: [u8; 16],
+}
+
+#[cfg(unix)]
+fn decode_control_hex(value: &str) -> Option<Vec<u8>> {
+    if value.is_empty() || !value.len().is_multiple_of(2) {
+        return None;
+    }
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let hi = (pair[0] as char).to_digit(16)?;
+            let lo = (pair[1] as char).to_digit(16)?;
+            Some((hi * 16 + lo) as u8)
+        })
+        .collect()
+}
+
 /// Execute one control command against the AP, returning the text reply and any
 /// frames to transmit (e.g. the deauth produced by `DEAUTH`). `ATTACH`/`DETACH`
 /// are handled by the socket server, not here.
@@ -427,7 +461,10 @@ pub use server::ControlServer;
 
 #[cfg(unix)]
 mod server {
-    use super::{handle_command_with_context, Ap, StationControlInfo};
+    use super::{
+        decode_control_hex, handle_command_with_context, Ap, ControlServiceOutput,
+        StationControlInfo, TestMldPeer,
+    };
     use crate::ap::PreparedCredentials;
     use std::io;
     use std::os::unix::net::UnixDatagram;
@@ -591,10 +628,12 @@ mod server {
             &mut self,
             ap: &mut Ap,
             station_info: &dyn Fn(&[u8; 6]) -> Option<StationControlInfo>,
-        ) -> Vec<Vec<u8>> {
+        ) -> ControlServiceOutput {
             self.apply_reload_results(ap);
             let mut frames = Vec::new();
-            let mut buf = [0u8; 4096];
+            let mut test_mgmt = Vec::new();
+            let mut test_mld_peers = Vec::new();
+            let mut buf = [0u8; 8192];
             const MAX_COMMANDS_PER_SERVICE: usize = 16;
             for _ in 0..MAX_COMMANDS_PER_SERVICE {
                 let (n, peer) = match self.sock.recv_from(&mut buf) {
@@ -643,6 +682,65 @@ mod server {
                         }
                         None => "FAIL reload worker unavailable\n".to_string(),
                     },
+                    _ if cmd.starts_with("TEST_MLD_PEER ") => {
+                        if std::env::var_os("RUSTAP_TEST_RAW_MGMT_TX").is_none() {
+                            "FAIL test management TX disabled\n".to_string()
+                        } else {
+                            let mut fields = cmd.split_ascii_whitespace();
+                            let _command = fields.next();
+                            let mld = fields.next().and_then(crate::util::try_mac_to_bytes);
+                            let link0 = fields.next().and_then(crate::util::try_mac_to_bytes);
+                            let link1 = fields.next().and_then(crate::util::try_mac_to_bytes);
+                            let tk = fields
+                                .next()
+                                .and_then(decode_control_hex)
+                                .and_then(|value| value.try_into().ok());
+                            if fields.next().is_some()
+                                || mld.is_none()
+                                || link0.is_none()
+                                || link1.is_none()
+                                || tk.is_none()
+                            {
+                                "FAIL usage: TEST_MLD_PEER <mld> <link0> <link1> <tk-hex>\n"
+                                    .to_string()
+                            } else {
+                                test_mld_peers.push(TestMldPeer {
+                                    mld: mld.expect("validated MLD"),
+                                    links: [
+                                        link0.expect("validated link 0"),
+                                        link1.expect("validated link 1"),
+                                    ],
+                                    tk: tk.expect("validated TK"),
+                                });
+                                "OK test MLD peer queued\n".to_string()
+                            }
+                        }
+                    }
+                    _ if cmd.starts_with("TEST_MGMT_TX ") => {
+                        if std::env::var_os("RUSTAP_TEST_RAW_MGMT_TX").is_none() {
+                            "FAIL test management TX disabled\n".to_string()
+                        } else {
+                            let mut fields = cmd.split_ascii_whitespace();
+                            let _command = fields.next();
+                            let link_id = fields.next().and_then(|value| value.parse::<u8>().ok());
+                            let frame = fields.next().and_then(decode_control_hex);
+                            if fields.next().is_some() {
+                                "FAIL usage: TEST_MGMT_TX <link-id> <frame-hex>\n".to_string()
+                            } else if !link_id.is_some_and(|id| id < 16) {
+                                "FAIL invalid link id\n".to_string()
+                            } else if !frame.as_ref().is_some_and(|frame| {
+                                (24..=4096).contains(&frame.len()) && frame[0] & 0x0c == 0
+                            }) {
+                                "FAIL invalid management frame\n".to_string()
+                            } else {
+                                let link_id = link_id.expect("validated link id");
+                                let frame = frame.expect("validated management frame");
+                                let length = frame.len();
+                                test_mgmt.push((link_id, frame));
+                                format!("OK link_id={link_id} len={length}\n")
+                            }
+                        }
+                    }
                     _ => {
                         let (r, fs) =
                             handle_command_with_context(ap, cmd, station_info, &self.ifname);
@@ -652,7 +750,11 @@ mod server {
                 };
                 let _ = self.sock.send_to(reply.as_bytes(), &peer);
             }
-            frames
+            ControlServiceOutput {
+                frames,
+                test_mgmt,
+                test_mld_peers,
+            }
         }
 
         /// Push one event line to every attached client; drop clients whose

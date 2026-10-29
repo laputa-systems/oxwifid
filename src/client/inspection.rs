@@ -12,6 +12,21 @@ impl Client {
         self.bssid
     }
 
+    /// Station MLD identity, when this is an MLO session.
+    pub fn mld_mac(&self) -> Option<[u8; 6]> {
+        self.mld_mac
+    }
+
+    /// Configured partner-link address. `None` on a one-link MLD session.
+    pub fn link1_mac(&self) -> Option<[u8; 6]> {
+        self.link1_mac
+    }
+
+    /// Selected AP MLD identity, when this is an MLO session.
+    pub fn ap_mld_mac(&self) -> Option<[u8; 6]> {
+        self.ap_mld_mac
+    }
+
     /// Pairwise temporal key currently installed by the supplicant state
     /// machine. Managed transports synchronize this into the driver before M4.
     pub fn pairwise_key(&self) -> Option<(&[u8], dot11::DataCipher)> {
@@ -19,6 +34,13 @@ impl Client {
             &self.pairwise_tk[..self.pairwise_cipher.key_len()],
             self.pairwise_cipher,
         ))
+    }
+
+    /// Installed EAPOL integrity/encryption keys for a completed four-way
+    /// handshake. This is read-only inspection state; production transports
+    /// do not otherwise export it.
+    pub fn handshake_keys(&self) -> Option<(&[u8; 16], &[u8; 16])> {
+        self.ptk_installed.then_some((&self.kck, &self.kek))
     }
 
     /// GTK and key index currently installed by the supplicant state machine.

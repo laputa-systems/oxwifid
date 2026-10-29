@@ -473,14 +473,31 @@ fn main() {
     }
     client.set_wmm(wmm);
     client.set_wmm_tid(wmm_tid);
-    if let (Some(m), Some(l1), Some(am)) = (mld_mac, link1_mac, ap_mld_mac) {
-        client.enable_mld(m, l1, am);
-        eprintln!(
-            "MLD enabled: mld={} link1={} ap_mld={} pause_m3={pause_m3}",
-            barely_ap::util::bytes_to_mac(&m),
-            barely_ap::util::bytes_to_mac(&l1),
-            barely_ap::util::bytes_to_mac(&am)
-        );
+    match (mld_mac, link1_mac, ap_mld_mac) {
+        (Some(m), Some(l1), Some(am)) => {
+            client.enable_mld(m, l1, am);
+            eprintln!(
+                "MLD enabled: mld={} link1={} ap_mld={} pause_m3={pause_m3}",
+                barely_ap::util::bytes_to_mac(&m),
+                barely_ap::util::bytes_to_mac(&l1),
+                barely_ap::util::bytes_to_mac(&am)
+            );
+        }
+        (Some(m), None, Some(am)) => {
+            client.enable_single_link_mld(m, am);
+            eprintln!(
+                "MLD enabled: mld={} links=association-only ap_mld={} pause_m3={pause_m3}",
+                barely_ap::util::bytes_to_mac(&m),
+                barely_ap::util::bytes_to_mac(&am)
+            );
+        }
+        (None, None, None) => {}
+        _ => {
+            eprintln!(
+                "barely-cli: MLD requires --mld-mac and --ap-mld-mac; --link1-mac is optional"
+            );
+            std::process::exit(2);
+        }
     }
     if pause_m3 {
         client.set_pause_m3();

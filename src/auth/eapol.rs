@@ -95,6 +95,10 @@ pub struct EapolM2Params<'a> {
 }
 
 pub fn build_eapol_m2(params: EapolM2Params<'_>) -> Vec<u8> {
+    build_eapol_m2_for_key_length(params, 0)
+}
+
+pub fn build_eapol_m2_for_key_length(params: EapolM2Params<'_>, key_length: u16) -> Vec<u8> {
     let EapolM2Params {
         bssid,
         sta,
@@ -119,9 +123,16 @@ pub fn build_eapol_m2(params: EapolM2Params<'_>) -> Vec<u8> {
     if let Some((oc, ch)) = oci {
         key_data.extend_from_slice(&oci_kde(oc, ch)); // OCV
     }
-    let body0 = build_eapol_key_body(ki, 0, replay_counter, snonce, &[0u8; 16], &key_data);
+    let body0 = build_eapol_key_body(
+        ki,
+        key_length,
+        replay_counter,
+        snonce,
+        &[0u8; 16],
+        &key_data,
+    );
     let mic = mic.compute(kck, &eapol_wrap(&body0));
-    let body = build_eapol_key_body(ki, 0, replay_counter, snonce, &mic, &key_data);
+    let body = build_eapol_key_body(ki, key_length, replay_counter, snonce, &mic, &key_data);
     let mut frame = eapol_data_header_tods(bssid, sta, sc);
     frame.extend_from_slice(&eapol_wrap(&body));
     frame

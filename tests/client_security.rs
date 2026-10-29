@@ -327,6 +327,61 @@ fn station_rejects_malformed_or_foreign_eapol_message1() {
 }
 
 #[test]
+fn mld_station_accepts_message1_addressed_to_its_mld_mac() {
+    let (mut ap, mut client, ap_mac, sta_link0) = wpa2_pair();
+    associate_without_eapol(&mut client, &mut ap, ap_mac, sta_link0);
+    let sta_mld = mac_to_bytes("02:00:00:00:10:00");
+    client.enable_mld(
+        sta_mld,
+        mac_to_bytes("02:00:00:00:10:02"),
+        mac_to_bytes("02:00:00:00:20:00"),
+    );
+
+    let m1 = dot11::build_eapol_m1(
+        &ap_mac,
+        &sta_mld,
+        &[0x55; 32],
+        1,
+        0,
+        dot11::KeyMic::HmacSha1,
+    );
+    assert_eq!(
+        client.handle_incoming(&framed(m1)).frames.len(),
+        1,
+        "nl80211 MLO downlink can use the STA MLD address as addr1"
+    );
+}
+
+#[test]
+fn mld_station_accepts_message1_sourced_from_the_ap_mld_mac() {
+    let (mut ap, mut client, ap_link0, sta_link0) = wpa2_pair();
+    associate_without_eapol(&mut client, &mut ap, ap_link0, sta_link0);
+    let ap_mld = mac_to_bytes("02:00:00:00:20:00");
+    client.enable_mld(
+        mac_to_bytes("02:00:00:00:10:00"),
+        mac_to_bytes("02:00:00:00:10:02"),
+        ap_mld,
+    );
+
+    let mut m1 = dot11::build_eapol_m1(
+        &ap_link0,
+        &sta_link0,
+        &[0x55; 32],
+        1,
+        0,
+        dot11::KeyMic::HmacSha1,
+    );
+    // Real nl80211 MLO control-port TX uses link0 as transmitter/BSSID but
+    // carries the AP MLD identity as the From-DS source address (addr3).
+    m1[16..22].copy_from_slice(&ap_mld);
+    assert_eq!(
+        client.handle_incoming(&framed(m1)).frames.len(),
+        1,
+        "the AP MLD source identity is part of the selected MLO AP"
+    );
+}
+
+#[test]
 fn message1_retry_with_a_newer_counter_reuses_the_same_snonce() {
     let (mut ap, mut client, ap_mac, sta) = wpa2_pair();
     associate_without_eapol(&mut client, &mut ap, ap_mac, sta);

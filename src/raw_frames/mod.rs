@@ -411,6 +411,7 @@ pub struct ClientNode {
     /// picks the matching access category.
     pub ping_tos: u8,
     announced: bool,
+    key_debug_announced: bool,
     pinged: bool,
 }
 
@@ -426,6 +427,7 @@ impl ClientNode {
             ping_gateway,
             ping_tos: 0,
             announced: false,
+            key_debug_announced: false,
             pinged: false,
         }
     }
@@ -440,12 +442,65 @@ impl Node for ClientNode {
         let mut frames = Vec::new();
         if self.client.maintenance(Instant::now()) {
             self.announced = false;
+            self.key_debug_announced = false;
             self.pinged = false;
             eprintln!("DISCONNECTED timeout");
         }
         if self.client.connected == 4 && !self.announced {
             eprintln!("AUTHENTICATED");
             self.announced = true;
+        }
+        if self.client.connected == 4
+            && !self.key_debug_announced
+            && std::env::var_os("RUSTAP_CLIENT_KEY_DEBUG").is_some()
+        {
+            let tk = self
+                .client
+                .pairwise_key()
+                .map(|(key, _)| crate::util::to_hex(key))
+                .unwrap_or_else(|| "none".to_string());
+            let (kck, kek) = self
+                .client
+                .handshake_keys()
+                .map(|(kck, kek)| (crate::util::to_hex(kck), crate::util::to_hex(kek)))
+                .unwrap_or_else(|| ("none".to_string(), "none".to_string()));
+            let (gtk_id, gtk) = self
+                .client
+                .group_key()
+                .map(|(id, key)| (id.to_string(), crate::util::to_hex(key)))
+                .unwrap_or_else(|| ("none".to_string(), "none".to_string()));
+            let igtk = self
+                .client
+                .igtk()
+                .map(|key| crate::util::to_hex(&key))
+                .unwrap_or_else(|| "none".to_string());
+            eprintln!(
+                "RUSTAP_CLIENT_KEYS mac={} mld={} bssid={} ap_mld={} link1={} kck={} kek={} tk={} gtk_id={} gtk={} igtk={}",
+                crate::util::bytes_to_mac(&self.client.mac),
+                self.client
+                    .mld_mac()
+                    .map(|mac| crate::util::bytes_to_mac(&mac))
+                    .unwrap_or_else(|| "none".to_string()),
+                self.client
+                    .bssid()
+                    .map(|mac| crate::util::bytes_to_mac(&mac))
+                    .unwrap_or_else(|| "none".to_string()),
+                self.client
+                    .ap_mld_mac()
+                    .map(|mac| crate::util::bytes_to_mac(&mac))
+                    .unwrap_or_else(|| "none".to_string()),
+                self.client
+                    .link1_mac()
+                    .map(|mac| crate::util::bytes_to_mac(&mac))
+                    .unwrap_or_else(|| "none".to_string()),
+                kck,
+                kek,
+                tk,
+                gtk_id,
+                gtk,
+                igtk,
+            );
+            self.key_debug_announced = true;
         }
         if self.client.connected == 4 && !self.pinged {
             if let Some((gw_mac, src_ip, gw_ip)) = self.ping_gateway {
@@ -467,6 +522,7 @@ impl Node for ClientNode {
         let out = self.client.handle_incoming(frame);
         if was_connected && self.client.connected != 4 {
             self.announced = false;
+            self.key_debug_announced = false;
             self.pinged = false;
             eprintln!("DISCONNECTED");
         }

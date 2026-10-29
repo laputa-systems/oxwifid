@@ -29,7 +29,11 @@ impl RadioRuntime {
                 self.stations.key_install_pending.remove(sta);
                 continue;
             }
-            let Some(tk) = self.ap.station_pending_pairwise_key(sta) else {
+            let Some(tk) = self
+                .ap
+                .station_pending_pairwise_key(sta)
+                .map(|key| zeroize::Zeroizing::new(key.to_vec()))
+            else {
                 self.stations.key_install_pending.remove(sta);
                 continue;
             };
@@ -38,7 +42,7 @@ impl RadioRuntime {
             let kernel_has_key = self
                 .stations
                 .pairwise_key(sta)
-                .is_some_and(|installed| installed == tk);
+                .is_some_and(|installed| installed == tk.as_slice());
             if !kernel_has_key
                 && !nl_install_key(
                     &mut self.io.commands,
@@ -46,7 +50,7 @@ impl RadioRuntime {
                     KeyInstall::pairwise(
                         ifindex,
                         key_sta,
-                        tk,
+                        tk.as_slice(),
                         self.ap.station_pairwise_cipher(sta).suite_selector(),
                     ),
                 )
@@ -56,6 +60,7 @@ impl RadioRuntime {
             if !kernel_has_key {
                 self.stations.set_pairwise_key(sta, tk.to_vec());
             }
+            self.ap.confirm_latest_pairwise_key_installed(sta);
             self.stations.key_install_pending.remove(sta);
             eprintln!(
                 "netlink AP: station {} PTK installed (unauthorized, awaiting M4)",
@@ -169,7 +174,7 @@ impl RadioRuntime {
                 ) {
                     continue;
                 }
-                self.stations.mark_authorized(sta);
+                self.stations.mark_authorized(sta, total_flags);
                 self.stations.key_pending.remove(sta);
                 newly_keyed = true;
                 eprintln!(

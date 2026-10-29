@@ -97,6 +97,33 @@ fn data_cipher_key_lengths_and_nl80211_selectors_are_exact() {
 }
 
 #[test]
+fn pmksa_reconnect_preserves_ccmp256_pairwise_selection() {
+    let ap_mac = [0x02, 0, 0, 0, 0, 0];
+    let sta_mac = [0x02, 0, 0, 0, 0xab, 0xcd];
+    let mut ap = Ap::new("pmksa-256", "password1234", ap_mac, 36);
+    ap.enable_sae();
+    ap.set_pairwise_cipher(DataCipher::Ccmp256);
+    let mut client = Client::new("pmksa-256", "password1234", sta_mac);
+    client.enable_sae();
+    client.set_pairwise_cipher(DataCipher::Ccmp256);
+
+    connect(&mut ap, &mut client);
+    assert_eq!(ap.station_pairwise_cipher(&sta_mac), DataCipher::Ccmp256);
+
+    let deauth = ap.kick(&sta_mac).expect("protected disconnect");
+    client.handle_incoming(&deauth);
+    assert_eq!(client.connected, 0);
+    connect(&mut ap, &mut client);
+
+    assert_eq!(client.connected, 4);
+    assert_eq!(
+        ap.station_pairwise_cipher(&sta_mac),
+        DataCipher::Ccmp256,
+        "cached reconnect must not silently fall back to CCMP-128"
+    );
+}
+
+#[test]
 fn sha256_ptk_expands_for_a_256_bit_temporal_key() {
     let pmk = [0x11; 32];
     let aa = [0x20; 6];

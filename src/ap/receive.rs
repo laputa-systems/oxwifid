@@ -58,8 +58,17 @@ impl Ap {
             }
         }
 
-        // Inactivity timer: any frame from a known station counts as activity.
-        if let Some(s) = self.stations.get_mut(&frame.addr2) {
+        // Resolve peer ownership once, before protocol dispatch. Keep `frame`
+        // unchanged: its link addresses are authenticated CCMP/GCMP inputs in
+        // userspace mode, while `sta` is the one association record that owns
+        // every address of a non-AP MLD. Netlink and raw/iface therefore apply
+        // exactly the same station identity rules without rewriting wire data.
+        let sta = self
+            .station_link_for_peer(&frame.addr2)
+            .unwrap_or(frame.addr2);
+
+        // Inactivity timer: a frame from any MLD alias refreshes its owner.
+        if let Some(s) = self.stations.get_mut(&sta) {
             s.last_activity = Instant::now();
         }
 
@@ -69,7 +78,7 @@ impl Ap {
         // could otherwise force with a crafted CCMP packet number).
         if frame.frame_type() == dot11::TYPE_DATA && frame.protected() {
             if frame.to_ds() {
-                self.handle_data_uplink(&frame, &mut out);
+                self.handle_data_uplink(&frame, sta, &mut out);
             }
             return out;
         }
@@ -77,7 +86,7 @@ impl Ap {
         // EAPOL is only accepted unprotected here — the 4-way handshake (msg 2/4)
         // runs before the PTK is installed.
         if frame.is_eapol() {
-            self.handle_eapol(&frame, &mut out);
+            self.handle_eapol(&frame, sta, &mut out);
             return out;
         }
 
@@ -85,14 +94,14 @@ impl Ap {
         if frame.frame_type() == dot11::TYPE_MGMT {
             match frame.subtype() {
                 dot11::SUBTYPE_PROBE_REQ => self.handle_probe_req(&frame, &mut out),
-                dot11::SUBTYPE_AUTH => self.handle_auth_req(&frame, &mut out),
+                dot11::SUBTYPE_AUTH => self.handle_auth_req(&frame, sta, &mut out),
                 dot11::SUBTYPE_ASSOC_REQ | dot11::SUBTYPE_REASSOC_REQ => {
-                    self.handle_assoc_req(&frame, &mut out)
+                    self.handle_assoc_req(&frame, sta, &mut out)
                 }
                 dot11::SUBTYPE_DEAUTH | dot11::SUBTYPE_DISASSOC => {
-                    self.handle_robust_mgmt(&frame, management_rx)
+                    self.handle_robust_mgmt(&frame, sta, management_rx)
                 }
-                dot11::SUBTYPE_ACTION => self.handle_action(&frame, management_rx, &mut out),
+                dot11::SUBTYPE_ACTION => self.handle_action(&frame, sta, management_rx, &mut out),
                 _ => {}
             }
         }
@@ -163,11 +172,15 @@ impl Ap {
         out.tx(frame);
     }
 
-    pub(super) fn handle_auth_req(&mut self, frame: &dot11::Dot11, out: &mut Outgoing) {
+    pub(super) fn handle_auth_req(
+        &mut self,
+        frame: &dot11::Dot11,
+        sta: [u8; 6],
+        out: &mut Outgoing,
+    ) {
         if frame.addr1 != self.mac {
             return;
         }
-        let sta = frame.addr2;
         let Some(auth) = dot11::parse_auth(&frame.body) else {
             return;
         };
@@ -211,108 +224,26 @@ impl Ap {
         // and can never fall back to the bare PSK path.
 
         // Open-system authentication (algorithm 0) -- WPA2/PSK, or SAE PMKSA reconnect
-        let mut restarted_association = None;
-        {
-            let entry = self
-                .stations
-                .entry(sta)
-                .or_insert_with(|| Station::new(sta));
-            // A duplicate auth within the backoff window is a retransmission (the
-            // STA didn't get our response and retried). Re-answer it idempotently
-            // — dropping it would stall a client over a lossy link — but do NOT
-            // restart the session (that's only for a genuinely new auth).
-            let retransmit = entry
-                .last_auth
-                .map(|t| now.duration_since(t) < BACKOFF)
-                .unwrap_or(false);
-            // A (re-)Authentication restarts the station's session, as in
-            // reference AP: drop any prior 4-way / association state so a reconnecting
-            // client derives a fresh PTK against a fresh ANonce. Without this, a
-            // station that left without a (seen) deauth keeps its stale ANonce and
-            // keys, and the reconnect's 4-way fails with a MIC/"wrong key".
-            //
-            // BUT: a re-Auth that interrupts an *in-flight initial 4-way* must NOT
-            // regenerate the ANonce. Real clients fall back to a PMKSA-cached
-            // reconnect (a second Auth+Assoc) mid-handshake; if each Association
-            // mints a fresh ANonce, the client's in-flight Message 2 — keyed to the
-            // ANonce we already sent it — never verifies, and every retry advances
-            // us one ANonce ahead of the client: a permanent off-by-one livelock
-            // (observed on ath12k, where the client always PMKSA-reconnects). While
-            // mid-handshake (we sent m1 but have not accepted m2) reuse the
-            // existing ANonce/replay pair. Once m2 verifies, `eapol_ready` is
-            // cleared and the pending pair is consumed before m3 can install a
-            // PTK, so any later authentication gets a full reset.
-            let mid_handshake = entry.anonce.is_some() && entry.eapol_ready && !entry.awaiting_m4;
-            if crate::util::netlink_debug_enabled() {
-                eprintln!(
-                    "AP: AUTH-REQ sta={} retransmit={retransmit} mid_handshake={mid_handshake} anonce_set={} associated={} eapol_ready={}",
-                    crate::util::bytes_to_mac(&sta),
-                    entry.anonce.is_some(),
-                    entry.associated,
-                    entry.eapol_ready,
-                );
-            }
-            if !retransmit && !mid_handshake {
-                if entry.associated {
-                    restarted_association = Some(entry.client_mld_mac.unwrap_or(sta));
-                }
-                entry.last_auth = Some(now);
-                entry.anonce = None;
-                entry.eapol_ready = false;
-                entry.awaiting_m4 = false;
-                entry.associated = false;
-                entry.eapol_replay = 0;
-                entry.m1_replay = 0;
-                entry.ptk_candidates.clear();
-                entry.last_rx_pn = [0; 17];
-                entry.last_rx_mgmt_pn = 0;
-                entry.sa_query = None;
-                // The key hierarchy this station negotiated is part of the
-                // session being retired, not a property of the MAC address.
-                // Leaving `sha256`/`owe` set made a station that once ran SAE
-                // keep SHA-256 + AES-CMAC key descriptors forever: on a
-                // transition-mode BSS its next plain WPA2-PSK reconnect derived
-                // the PTK with the wrong hash and every message 2 MIC failed.
-                // PMKSA fast-reconnect re-establishes both flags from the cache
-                // at association, which happens after this reset.
-                entry.sha256 = false;
-                entry.owe = false;
-                entry.psk_sha256 = false;
-                entry.pmf = false;
-                entry.sae_h2e = false;
-                entry.kck.zeroize();
-                entry.kek.zeroize();
-                entry.tk.zeroize();
-                entry.pairwise_tk.zeroize();
-                entry.gtk.zeroize();
-                entry.gtk = random_bytes::<16>();
-                // A strict GTK rekey may have been queued immediately before
-                // this fresh Authentication arrived. Its Message 1 belongs to
-                // the retired PTK/session; leaving this flag set makes the new
-                // four-way Message 2 enter the group-key parser and get dropped.
-                entry.group_rekeying = false;
-                entry.pending_eapol = None; // no stale m1/m3 to retransmit
-                                            // Drop any credential-file PMK pinned by a previous 4-way so the
-                                            // candidate trial (per-MAC -> wildcard -> default) re-runs — a
-                                            // re-onboarded device may use a different password now. (SAE uses
-                                            // algorithm-3 auth and never reaches this open-auth reset; PMKSA
-                                            // fast-reconnect re-sets `pmk` from the cache at association.)
-                entry.set_pmk(None);
-            } else if !retransmit {
-                // Mid-message-1 re-auth: keep the ANonce/replay state, just
-                // note the auth time so the backoff window tracks the latest attempt.
-                entry.last_auth = Some(now);
-            }
-        }
-        if let Some(mac) = restarted_association {
+        let retransmit = self
+            .stations
+            .get(&sta)
+            .and_then(|entry| entry.last_auth)
+            .is_some_and(|last_auth| now.duration_since(last_auth) < BACKOFF);
+        if crate::util::netlink_debug_enabled() {
+            let entry = self.stations.get(&sta);
             eprintln!(
-                "AP: station {} started a fresh authentication while associated; retiring old session",
-                crate::util::bytes_to_mac(&mac)
+                "AP: AUTH-REQ sta={} retransmit={retransmit} anonce_set={} associated={} eapol_ready={}",
+                crate::util::bytes_to_mac(&sta),
+                entry.is_some_and(|entry| entry.anonce.is_some()),
+                entry.is_some_and(|entry| entry.associated),
+                entry.is_some_and(|entry| entry.eapol_ready),
             );
-            self.events.push(ApEvent::Disconnected { mac, reason: 0 });
-            if self.strict_rekey && self.stations.values().any(|s| s.associated) {
-                self.group_rekey_due = true;
-            }
+        }
+        if !retransmit {
+            self.disconnect(&sta, 0);
+            let mut entry = Station::new(sta);
+            entry.last_auth = Some(now);
+            self.stations.insert(sta, entry);
         }
 
         // recv_pkt resets the sequence counter on auth
@@ -320,5 +251,57 @@ impl Ap {
         let sc = self.next_sc();
         let auth = dot11::build_auth(&self.mac, &sta, sc);
         out.tx(auth);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn protected_mld_ap() -> (Ap, [u8; 6], [u8; 6], [u8; 6]) {
+        let ap_mac = [0x02, 0, 0, 0, 0x10, 1];
+        let sta = [0x02, 0, 0, 0, 0x50, 1];
+        let sta_mld = [0x02, 0, 0, 0, 0x50, 0];
+        let partner = [0x02, 0, 0, 0, 0x50, 2];
+        let mut ap = Ap::new("identity-test", "device-password", ap_mac, 1);
+        ap.mld = true;
+        ap.mld_mac = [0x02, 0, 0, 0, 0x10, 0];
+
+        let mut station = Station::new(sta);
+        station.associated = true;
+        station.pmf = true;
+        station.tk = [0x44; 16];
+        station.pairwise_tk[..16].copy_from_slice(&station.tk);
+        station.client_mld_mac = Some(sta_mld);
+        station.client_mld_links = vec![(1, partner)];
+        ap.stations.insert(sta, station);
+        (ap, sta, sta_mld, partner)
+    }
+
+    fn open_auth(ap: &[u8; 6], source: &[u8; 6]) -> Vec<u8> {
+        prepend_radiotap(dot11::build_auth_req(ap, source, 0))
+    }
+
+    fn assert_contested_session_is_preserved(mut ap: Ap, sta: [u8; 6], alias: [u8; 6]) {
+        let before = ap.station_tk(&sta);
+        let frame = open_auth(&ap.mac, &alias);
+        let out = ap.handle_kernel_incoming(&frame);
+        assert!(ap.is_associated(&sta));
+        assert_eq!(ap.station_tk(&sta), before);
+        assert_eq!(ap.station_macs(), vec![sta]);
+        assert_eq!(out.frames.len(), 1);
+        let action = dot11::strip_radiotap(&out.frames[0])
+            .and_then(dot11::Dot11::parse)
+            .expect("SA Query parses");
+        assert_eq!(action.subtype(), dot11::SUBTYPE_ACTION);
+    }
+
+    #[test]
+    fn kernel_dispatch_uses_the_same_mld_owner_as_userspace_dispatch() {
+        let (ap, sta, sta_mld, _) = protected_mld_ap();
+        assert_contested_session_is_preserved(ap, sta, sta_mld);
+
+        let (ap, sta, _, partner) = protected_mld_ap();
+        assert_contested_session_is_preserved(ap, sta, partner);
     }
 }

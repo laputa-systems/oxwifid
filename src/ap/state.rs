@@ -1,4 +1,4 @@
-use super::{ApEvent, AsyncSae, MldLink, PendingHandshake, PmksaEntry, RequestRate, Station};
+use super::{ApEvent, AsyncSae, MldLink, PmksaEntry, RequestRate, Station};
 use crate::frames as dot11;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -136,24 +136,11 @@ pub struct Ap {
     /// PMKSA cache keyed by PMKID and the authenticated station identity. For an
     /// MLD this identity is the stable MLD MAC; otherwise it is the link MAC.
     pub(super) pmksa_cache: HashMap<([u8; 16], [u8; 6]), PmksaEntry>,
-    /// ANonce held for a station whose *initial* 4-way has not yet completed,
-    /// keyed by MAC so it survives the STA being torn down and rebuilt. A real
-    /// client that can't finish the first handshake (e.g. our m1 was dropped)
-    /// deauthenticates and reconnects — often via a PMKSA fast-reconnect — but
-    /// keeps answering the m1 it *did* receive. Minting a fresh ANonce on each
-    /// reconnect leaves us one ANonce ahead of the client forever (its Message 2
-    /// keys to a stale ANonce and the MIC never verifies): a livelock seen on
-    /// ath12k. Reusing the same ANonce and replay counter until message 2 verifies
-    /// keeps both sides in lock-step. The entry is consumed before message 3 is
-    /// sent (and therefore before a PTK can be installed), and expires after
-    /// `ANONCE_HOLD`.
-    pub(super) pending_anonce: HashMap<[u8; 6], PendingHandshake>,
-    /// Earliest expiry among SAE/SA Query/ANonce/PMKSA state. Expensive table
+    /// Earliest expiry among SAE/SA Query/PMKSA state. Expensive table
     /// maintenance is performed only when this deadline is reached.
     pub(super) maintenance_deadline: Option<Instant>,
-    /// Per-station EAPOL deadlines. Stale entries are invalidated by the
-    /// station's generation counter, so the normal radio-loop tick is O(1).
     pub(super) eapol_deadlines: BinaryHeap<Reverse<(Instant, u64, [u8; 6])>>,
+    pub(super) eapol_timer_generation: u64,
     /// Stations removed from the portable state machine since the transport
     /// last reconciled its kernel/VLAN bookkeeping.
     pub(super) removed_stations: Vec<[u8; 6]>,

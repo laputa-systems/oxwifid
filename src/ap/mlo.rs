@@ -237,6 +237,21 @@ impl Ap {
         })
     }
 
+    /// Whether `mld` can identify the peer whose association-link address is
+    /// `sta`. Authentication learns this identity before Association supplies
+    /// the complete link set, so both stages must enforce the same ownership
+    /// rule: no peer or AP address may name two protocol objects.
+    pub(super) fn peer_mld_identity_available(&self, sta: &[u8; 6], mld: &[u8; 6]) -> bool {
+        let is_ap_address = |mac: &[u8; 6]| {
+            *mac == self.mld_mac || self.active_mld_links().iter().any(|link| link.mac == *mac)
+        };
+        Self::is_valid_peer_mac(sta)
+            && Self::is_valid_peer_mac(mld)
+            && !is_ap_address(sta)
+            && !is_ap_address(mld)
+            && !self.peer_mac_in_use_by_other_station(sta, mld)
+    }
+
     /// The affiliated link a station actually associated on. A client may
     /// (re)associate on ANY of the AP's links — wpa_supplicant routinely picks
     /// the 5/6 GHz link even when link 0 is 2.4 GHz — so the association link is
@@ -277,12 +292,7 @@ impl Ap {
         let mut ap_addrs: HashSet<[u8; 6]> = active_links.iter().map(|l| l.mac).collect();
         ap_addrs.insert(self.mld_mac);
 
-        if !Self::is_valid_peer_mac(sta)
-            || !Self::is_valid_peer_mac(client_mld)
-            || ap_addrs.contains(sta)
-            || ap_addrs.contains(client_mld)
-            || self.peer_mac_in_use_by_other_station(sta, client_mld)
-        {
+        if !self.peer_mld_identity_available(sta, client_mld) {
             return None;
         }
 

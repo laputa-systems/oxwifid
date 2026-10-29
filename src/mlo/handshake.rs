@@ -65,6 +65,18 @@ fn multi_link_sta(mld_mac: &[u8; 6], link1_mac: &[u8; 6]) -> Vec<u8> {
     ext_ie(107, &ml)
 }
 
+/// Basic Multi-Link element for a station that negotiates only its
+/// association link. It still carries the station MLD identity and MLD
+/// capabilities, but has no Per-STA Profile for another affiliated link.
+fn multi_link_sta_single(mld_mac: &[u8; 6]) -> Vec<u8> {
+    let mut ml = Vec::new();
+    ml.extend_from_slice(&[0x00, 0x01]); // ML control: Basic, MLD-Caps present
+    ml.push(9); // Common Info Length
+    ml.extend_from_slice(mld_mac); // MLD MAC Address
+    ml.extend_from_slice(&[0x00, 0x00]); // MLD Capabilities
+    ext_ie(107, &ml)
+}
+
 /// Fixed Basic Multi-Link element for Authentication frames: Common Info only
 /// (MLD MAC), no per-STA profile and no presence bits. reference implementation use
 /// this exact 12-octet IE shape during SAE MLD authentication.
@@ -86,12 +98,113 @@ pub fn build_assoc_req_mld(
     ssid: &[u8],
     sc: u16,
 ) -> Vec<u8> {
+    build_assoc_req_mld_with_rsn(
+        ap_bssid,
+        sta_link0,
+        mld_mac,
+        link1_mac,
+        ssid,
+        sc,
+        &AMLD_RSN_SAE,
+    )
+}
+
+/// One-link MLD association request. The association-link BSSID identifies
+/// the selected AP link; the Basic Multi-Link element retains the station MLD
+/// identity without advertising a partner-link profile.
+pub fn build_assoc_req_mld_single(
+    ap_bssid: &[u8; 6],
+    sta_link: &[u8; 6],
+    mld_mac: &[u8; 6],
+    ssid: &[u8],
+    sc: u16,
+) -> Vec<u8> {
+    build_assoc_req_mld_single_with_rsn(ap_bssid, sta_link, mld_mac, ssid, sc, &AMLD_RSN_SAE)
+}
+
+/// MLD cached-PMKSA association request. Unlike the legacy PMKSA request, this
+/// retains the Basic Multi-Link element and partner-link profile so the AP can
+/// look up the cache entry by the stable non-AP MLD address.
+#[allow(clippy::too_many_arguments)]
+pub fn build_assoc_req_mld_pmkid_for_cipher(
+    ap_bssid: &[u8; 6],
+    sta_link0: &[u8; 6],
+    mld_mac: &[u8; 6],
+    link1_mac: &[u8; 6],
+    ssid: &[u8],
+    pmkid: &[u8; 16],
+    sc: u16,
+    cipher: DataCipher,
+) -> Vec<u8> {
+    let mut body = AMLD_RSN_SAE[2..22].to_vec();
+    body[11] = cipher.suite_type();
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(pmkid);
+    body.extend_from_slice(&AMLD_RSN_SAE[24..]);
+    let rsn = ie(48, &body);
+    build_assoc_req_mld_with_rsn(ap_bssid, sta_link0, mld_mac, link1_mac, ssid, sc, &rsn)
+}
+
+/// Cached-PMKSA variant of [`build_assoc_req_mld_single`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_assoc_req_mld_single_pmkid_for_cipher(
+    ap_bssid: &[u8; 6],
+    sta_link: &[u8; 6],
+    mld_mac: &[u8; 6],
+    ssid: &[u8],
+    pmkid: &[u8; 16],
+    sc: u16,
+    cipher: DataCipher,
+) -> Vec<u8> {
+    let mut body = AMLD_RSN_SAE[2..22].to_vec();
+    body[11] = cipher.suite_type();
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(pmkid);
+    body.extend_from_slice(&AMLD_RSN_SAE[24..]);
+    let rsn = ie(48, &body);
+    build_assoc_req_mld_single_with_rsn(ap_bssid, sta_link, mld_mac, ssid, sc, &rsn)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_assoc_req_mld_with_rsn(
+    ap_bssid: &[u8; 6],
+    sta_link0: &[u8; 6],
+    mld_mac: &[u8; 6],
+    link1_mac: &[u8; 6],
+    ssid: &[u8],
+    sc: u16,
+    rsn: &[u8],
+) -> Vec<u8> {
+    let ml = multi_link_sta(mld_mac, link1_mac);
+    build_assoc_req_mld_frame(ap_bssid, sta_link0, ssid, sc, rsn, &ml)
+}
+
+fn build_assoc_req_mld_single_with_rsn(
+    ap_bssid: &[u8; 6],
+    sta_link: &[u8; 6],
+    mld_mac: &[u8; 6],
+    ssid: &[u8],
+    sc: u16,
+    rsn: &[u8],
+) -> Vec<u8> {
+    let ml = multi_link_sta_single(mld_mac);
+    build_assoc_req_mld_frame(ap_bssid, sta_link, ssid, sc, rsn, &ml)
+}
+
+fn build_assoc_req_mld_frame(
+    ap_bssid: &[u8; 6],
+    sta_link: &[u8; 6],
+    ssid: &[u8],
+    sc: u16,
+    rsn: &[u8],
+    ml: &[u8],
+) -> Vec<u8> {
     let mut v = dot11_header(
         TYPE_MGMT,
         SUBTYPE_ASSOC_REQ,
-        FC_TODS,
+        0,
         ap_bssid,
-        sta_link0,
+        sta_link,
         ap_bssid,
         sc,
     );
@@ -100,11 +213,11 @@ pub fn build_assoc_req_mld(
     v.extend_from_slice(&ie(0, ssid));
     v.extend_from_slice(&AMLD_RATES);
     v.extend_from_slice(&AMLD_EXTRATES);
-    v.extend_from_slice(&AMLD_RSN_SAE);
+    v.extend_from_slice(rsn);
     v.extend_from_slice(&AMLD_HTCAP);
     v.extend_from_slice(&AMLD_EXTCAP);
     v.extend_from_slice(&AMLD_HECAP);
-    v.extend_from_slice(&multi_link_sta(mld_mac, link1_mac));
+    v.extend_from_slice(ml);
     v.extend_from_slice(&AMLD_EHTCAP);
     v.extend_from_slice(&RSNXE_H2E); // SAE H2E capability (RSNXE)
     v.extend_from_slice(&AMLD_WMM);

@@ -185,6 +185,7 @@ pub struct Station {
     /// Whether the private VLAN group's first-station initialization has run.
     /// Association TX-status can be duplicated, so the transition must be
     /// idempotent within one AP_VLAN lifetime.
+    #[cfg(any(target_os = "linux", test))]
     pub(super) vlan_group_initialized: bool,
     /// Fingerprint of the client's association characteristics, for the failure
     /// log (set at association; 0 before then).
@@ -292,6 +293,7 @@ impl Station {
             igtk: random_bytes::<16>(),
             igtk_key_id: 4,
             igtk_ipn: [0; 6],
+            #[cfg(any(target_os = "linux", test))]
             vlan_group_initialized: false,
             traits: 0,
             wmm: false,

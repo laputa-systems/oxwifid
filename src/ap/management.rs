@@ -75,8 +75,12 @@ impl Ap {
 
     /// PMF enforcement for received Deauth/Disassoc: under PMF only a valid
     /// CCMP-protected frame tears the station down; unprotected ones are dropped.
-    pub(super) fn handle_robust_mgmt(&mut self, frame: &dot11::Dot11, management_rx: ManagementRx) {
-        let sta = frame.addr2;
+    pub(super) fn handle_robust_mgmt(
+        &mut self,
+        frame: &dot11::Dot11,
+        sta: [u8; 6],
+        management_rx: ManagementRx,
+    ) {
         let pmf = match self.stations.get(&sta) {
             Some(s) => s.pmf,
             None => return,
@@ -95,7 +99,7 @@ impl Ap {
         // may tear down the association. `protected_mgmt_body` gives exactly
         // one component ownership of MIC/replay validation: this protocol
         // engine in raw mode, mac80211 in nl80211 mode.
-        let Some(plain) = self.protected_mgmt_body(frame, management_rx) else {
+        let Some(plain) = self.protected_mgmt_body(frame, sta, management_rx) else {
             return;
         };
         let reason = plain
@@ -119,10 +123,10 @@ impl Ap {
     pub(super) fn handle_action(
         &mut self,
         frame: &dot11::Dot11,
+        sta: [u8; 6],
         management_rx: ManagementRx,
         out: &mut Outgoing,
     ) {
-        let sta = frame.addr2;
         // 802.11v BTM Response (unprotected, e.g. WPA2): the client's reply to
         // our steering request.
         if !frame.protected() {
@@ -164,7 +168,7 @@ impl Ap {
         }
         // Everything below is robust. In raw mode this verifies CCMP/GCMP and
         // advances the replay window; in nl80211 mode mac80211 already did so.
-        let Some(plain) = self.protected_mgmt_body(frame, management_rx) else {
+        let Some(plain) = self.protected_mgmt_body(frame, sta, management_rx) else {
             return;
         };
         if let Some((action, trans)) = dot11::parse_sa_query(&plain) {
@@ -216,6 +220,7 @@ impl Ap {
     fn protected_mgmt_body(
         &mut self,
         frame: &dot11::Dot11,
+        sta: [u8; 6],
         management_rx: ManagementRx,
     ) -> Option<Vec<u8>> {
         #[cfg(not(target_os = "linux"))]
@@ -223,7 +228,6 @@ impl Ap {
         if !frame.protected() {
             return None;
         }
-        let sta = frame.addr2;
         // Even on the kernel path, require a completed userspace association.
         // This prevents a protected-looking event for an unknown/half-keyed
         // peer from changing protocol state.

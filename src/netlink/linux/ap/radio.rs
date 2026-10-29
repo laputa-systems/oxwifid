@@ -78,6 +78,7 @@ pub fn run_offload_ap(
         notifier,
         bssid,
         event_buffer: vec![0u8; 65536],
+        class3_deauths: std::collections::HashMap::new(),
     };
 
     // Initialize the base BSS group-key context before accepting

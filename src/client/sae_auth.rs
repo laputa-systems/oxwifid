@@ -176,17 +176,24 @@ impl Client {
                 let Some(bssid) = self.bssid else { return };
                 // Cache the PMKSA for fast reconnect.
                 if let Some((pmk, pmkid)) = pmk_pmkid {
-                    self.set_cached_pmksa(Some((bssid, pmkid, pmk)));
+                    let ap_identity = self.ap_mld_mac.unwrap_or(bssid);
+                    self.set_cached_pmksa(Some((ap_identity, pmkid, pmk)));
                 }
                 let sc = self.next_sc();
                 let ssid = self.ssid.clone();
                 // SAE associations must advertise the SAE AKM, not WPA2-PSK,
                 // otherwise the AP rejects with "Invalid AKMP". For MLD, send the
                 // 2-link assoc carrying the per-STA profile.
-                if let (Some(mld), Some(l1)) = (self.mld_mac, self.link1_mac) {
-                    out.tx(dot11::build_assoc_req_mld(
-                        &bssid, &self.mac, &mld, &l1, &ssid, sc,
-                    ));
+                if let Some(mld) = self.mld_mac {
+                    if let Some(l1) = self.link1_mac {
+                        out.tx(dot11::build_assoc_req_mld(
+                            &bssid, &self.mac, &mld, &l1, &ssid, sc,
+                        ));
+                    } else {
+                        out.tx(dot11::build_assoc_req_mld_single(
+                            &bssid, &self.mac, &mld, &ssid, sc,
+                        ));
+                    }
                 } else {
                     out.tx(self.with_wmm(dot11::build_assoc_req_sae_for_cipher(
                         &bssid,

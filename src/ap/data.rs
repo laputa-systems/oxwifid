@@ -3,8 +3,12 @@
 use super::*;
 
 impl Ap {
-    pub(super) fn handle_data_uplink(&mut self, frame: &dot11::Dot11, out: &mut Outgoing) {
-        let sta = frame.addr2;
+    pub(super) fn handle_data_uplink(
+        &mut self,
+        frame: &dot11::Dot11,
+        sta: [u8; 6],
+        out: &mut Outgoing,
+    ) {
         let bssid = frame.addr1;
         if bssid != self.mac {
             return;
@@ -56,8 +60,15 @@ impl Ap {
         let sec = self.mld_data_rx_sec_addrs(&sta, frame);
         match dot11::decrypt_protected_data_sec(cipher, frame, &tk[..cipher.key_len()], false, sec)
         {
-            // sanity: source MAC in the Ethernet frame must match the station
-            Some(eth) if eth.len() >= 12 && eth[6..12] == sta => {
+            Some(eth) if eth.len() >= 12 => {
+                // The Ethernet source may be any address owned by this MLD,
+                // while state and replay counters remain on the association-
+                // link record.
+                let mut source = [0u8; 6];
+                source.copy_from_slice(&eth[6..12]);
+                if self.station_link_for_peer(&source) != Some(sta) {
+                    return;
+                }
                 if let Some(s) = self.stations.get_mut(&sta) {
                     s.last_rx_pn[replay_index] = pn;
                 }
@@ -68,7 +79,8 @@ impl Ap {
                 if self.guest {
                     let mut dst = [0u8; 6];
                     dst.copy_from_slice(&eth[0..6]);
-                    if matches!(self.stations.get(&dst), Some(d) if d.associated) {
+                    let owner = self.station_link_for_peer(&dst).unwrap_or(dst);
+                    if matches!(self.stations.get(&owner), Some(d) if d.associated) {
                         return;
                     }
                 }
@@ -100,8 +112,11 @@ impl Ap {
         // own stations is station-to-station traffic reflected back by an
         // external bridge (the direct path is already dropped on uplink).
         // Covers hairpinned unicast and re-broadcast alike.
-        if self.guest && matches!(self.stations.get(&src), Some(s) if s.associated) {
-            return frames;
+        if self.guest {
+            let owner = self.station_link_for_peer(&src).unwrap_or(src);
+            if matches!(self.stations.get(&owner), Some(s) if s.associated) {
+                return frames;
+            }
         }
 
         let (cipher, key_id, pn, tk, a1, qos_tid, sec_addrs) =
@@ -124,11 +139,12 @@ impl Ap {
                     None,
                 )
             } else {
-                match self.stations.get(&dst) {
+                let sta = self.station_link_for_peer(&dst).unwrap_or(dst);
+                match self.stations.get(&sta) {
                     Some(s) if s.associated => {}
                     _ => return frames,
                 }
-                let s = self.stations.get_mut(&dst).unwrap();
+                let s = self.stations.get_mut(&sta).unwrap();
                 let Some(pn) = s.next_client_pn() else {
                     return frames;
                 };
@@ -141,8 +157,8 @@ impl Ap {
                 };
                 let tk = s.pairwise_tk;
                 let cipher = s.pairwise_cipher;
-                let sec = self.mld_data_tx_sec_addrs(&dst, &src);
-                (cipher, 0u8, pn, tk, dst, qos, sec)
+                let sec = self.mld_data_tx_sec_addrs(&sta, &src);
+                (cipher, 0u8, pn, tk, sta, qos, sec)
             };
 
         let sc = self.next_sc();

@@ -1,2 +1,3 @@
 target/*
 target-linux/
+kernel/mt7996-rust/out/

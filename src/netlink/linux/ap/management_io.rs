@@ -1,10 +1,11 @@
 use super::*;
 
+/// Resolve the interface's wireless device and, when reported, its wiphy.
 pub(super) fn nl_get_interface_wdev(
     sock: &mut NetlinkSocket,
     family: u16,
     ifindex: u32,
-) -> io::Result<u64> {
+) -> io::Result<(u64, Option<u32>)> {
     let seq = sock.next_seq();
     let request = GenlMessage::new(family, NL80211_CMD_GET_INTERFACE, 0, seq)
         .attr(Attr::u32(NL80211_ATTR_IFINDEX, ifindex));
@@ -35,7 +36,8 @@ pub(super) fn nl_get_interface_wdev(
                         .ok_or_else(|| {
                             io::Error::new(io::ErrorKind::InvalidData, "short nl80211 WDEV")
                         })?;
-                return Ok(u64::from_ne_bytes(bytes));
+                let wiphy = msg::find_attr(&attributes, NL80211_ATTR_WIPHY).and_then(native_u32);
+                return Ok((u64::from_ne_bytes(bytes), wiphy));
             }
         }
     }
@@ -83,6 +85,25 @@ pub(super) fn nl_register_ap_frames(
         ))?;
     }
     Ok(())
+}
+
+/// Ask cfg80211 to report Data/PS-Poll frames from stations it does not
+/// consider associated (`NL80211_CMD_UNEXPECTED_FRAME`).
+///
+/// mac80211 otherwise drops these silently, so a client that still believes
+/// it is associated (after an AP restart or kernel station loss) never gets
+/// the class-3 Deauthentication that makes it rejoin. The events are unicast
+/// to the registering socket, so this must run on the event socket.
+pub(super) fn nl_register_unexpected_frames(
+    sock: &mut NetlinkSocket,
+    family: u16,
+    ifindex: u32,
+) -> io::Result<()> {
+    let seq = sock.next_seq();
+    sock.request_ack(
+        GenlMessage::new(family, NL80211_CMD_UNEXPECTED_FRAME, 0, seq)
+            .attr(Attr::u32(NL80211_ATTR_IFINDEX, ifindex)),
+    )
 }
 
 pub(super) fn management_message(

@@ -29,13 +29,11 @@ impl Ap {
         self.arm_eapol_timer(sta);
     }
 
-    /// The successful Association Response was not acknowledged. The netlink
-    /// transport removes the kernel station in this case, so cancel the 4-way
-    /// work that was prepared speculatively before the response was sent. Keep
-    /// the authentication/ANonce state so a retransmitted association request
-    /// can restart cleanly without racing an obsolete EAPOL retry.
     pub fn note_assoc_response_not_acked(&mut self, sta: &[u8; 6]) {
         if let Some(s) = self.stations.get_mut(sta) {
+            s.anonce = None;
+            s.m1_replay = 0;
+            s.eapol_replay = 0;
             s.pending_eapol = None;
             s.eapol_ready = false;
             s.awaiting_m4 = false;
@@ -107,6 +105,7 @@ impl Ap {
         {
             let Reverse((_deadline, generation, mac)) =
                 self.eapol_deadlines.pop().expect("peeked deadline");
+            let next_generation = self.next_eapol_timer_generation();
             let action = {
                 let Some(s) = self.stations.get_mut(&mac) else {
                     continue;
@@ -121,8 +120,7 @@ impl Ap {
                     s.eapol_tx = now;
                     s.eapol_retries += 1;
                     s.eapol_acked = false;
-                    s.eapol_timer_generation = s.eapol_timer_generation.wrapping_add(1);
-                    let next_generation = s.eapol_timer_generation;
+                    s.eapol_timer_generation = next_generation;
                     Some(Ok((frame, next_generation)))
                 }
             };
@@ -165,11 +163,9 @@ impl Ap {
     }
 
     pub(super) fn arm_eapol_timer(&mut self, sta: &[u8; 6]) {
-        let Some(s) = self.stations.get_mut(sta) else {
+        let Some(s) = self.stations.get(sta) else {
             return;
         };
-        s.eapol_timer_generation = s.eapol_timer_generation.wrapping_add(1);
-        let generation = s.eapol_timer_generation;
         let Some(_) = s.pending_eapol else {
             return;
         };
@@ -178,19 +174,24 @@ impl Ap {
         } else {
             EAPOL_TIMEOUT
         };
+        let deadline = s.eapol_tx + timeout;
+        let generation = self.next_eapol_timer_generation();
+        self.stations
+            .get_mut(sta)
+            .expect("station was present")
+            .eapol_timer_generation = generation;
         self.eapol_deadlines
-            .push(Reverse((s.eapol_tx + timeout, generation, *sta)));
+            .push(Reverse((deadline, generation, *sta)));
     }
 
     pub(super) fn cancel_eapol_timer(&mut self, sta: &[u8; 6]) {
+        let generation = self.next_eapol_timer_generation();
         if let Some(s) = self.stations.get_mut(sta) {
-            s.eapol_timer_generation = s.eapol_timer_generation.wrapping_add(1);
+            s.eapol_timer_generation = generation;
         }
     }
 
     fn run_deadline_maintenance(&mut self, now: Instant) {
-        self.pending_anonce
-            .retain(|_, pending| now.duration_since(pending.created_at) < ANONCE_HOLD);
         if let Some(worker) = self.async_sae.as_mut() {
             worker
                 .pending
@@ -233,9 +234,6 @@ impl Ap {
                 next = Some(deadline);
             }
         };
-        for pending in self.pending_anonce.values() {
-            consider(pending.created_at + ANONCE_HOLD);
-        }
         for station in self.stations.values() {
             if !station.associated && station.sae.is_some() && !station.sae_confirmed {
                 consider(station.last_activity + SAE_AUTH_TIMEOUT);
@@ -445,6 +443,10 @@ impl Ap {
         std::mem::take(&mut self.removed_stations)
     }
 
+    pub fn pending_removed_stations(&self) -> &[[u8; 6]] {
+        &self.removed_stations
+    }
+
     /// Drain stations whose latest M2-derived PTK candidate is ready for a
     /// driver-only install. This deliberately precedes M4/authorization: the
     /// kernel needs the PTK to establish the peer's protected data context
@@ -595,18 +597,41 @@ impl Ap {
     /// `Disconnected` event) and returns the radiotap-prefixed deauth to send,
     /// or `None` if the station is unknown. PMF stations get a protected deauth.
     pub fn kick(&mut self, mac: &[u8; 6]) -> Option<Vec<u8>> {
-        if !self.stations.contains_key(mac) {
-            return None;
-        }
+        let sta = self.station_link_for_peer(mac)?;
         let frame = self
-            .protected_deauth(mac, 3)
-            .unwrap_or_else(|| prepend_radiotap(dot11::build_deauth(&self.mac, mac, 3)));
-        self.disconnect(mac, 3);
+            .protected_deauth(&sta, 3)
+            .unwrap_or_else(|| prepend_radiotap(dot11::build_deauth(&self.mac, &sta, 3)));
+        self.disconnect(&sta, 3);
         Some(frame)
     }
 
     /// The deduplicated, fingerprinted log of failed auth / decryption attempts.
     pub fn failures(&self) -> &crate::failures::FailureLog {
         &self.failures
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timer_generation_does_not_repeat_after_station_replacement() {
+        let sta = [0x02, 0, 0, 0, 0, 1];
+        let mut ap = Ap::new("timer", "device-password", [0x02, 0, 0, 0, 0, 0], 1);
+        let mut first = Station::new(sta);
+        first.pending_eapol = Some(vec![1]);
+        ap.stations.insert(sta, first);
+        ap.arm_eapol_timer(&sta);
+        let first_generation = ap.stations[&sta].eapol_timer_generation;
+
+        ap.disconnect(&sta, 1);
+        let mut second = Station::new(sta);
+        second.pending_eapol = Some(vec![2]);
+        ap.stations.insert(sta, second);
+        ap.arm_eapol_timer(&sta);
+        let second_generation = ap.stations[&sta].eapol_timer_generation;
+
+        assert_ne!(first_generation, second_generation);
     }
 }

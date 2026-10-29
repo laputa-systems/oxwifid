@@ -124,7 +124,8 @@ pub struct Client {
     igtk: Option<[u8; 16]>,
     /// BIGTK installed from EAPOL message 3 (Beacon Protection).
     bigtk: Option<[u8; 16]>,
-    /// PMKSA cache for fast reconnect (bssid, PMKID, PMK).
+    /// PMKSA cache for fast reconnect (AP identity, PMKID, PMK). The identity
+    /// is the AP MLD address for MLO and the BSSID for a legacy BSS.
     cached_pmksa: Option<([u8; 6], [u8; 16], [u8; 32])>,
     cached_pmksa_at: Option<Instant>,
     pmksa_reconnect: bool,

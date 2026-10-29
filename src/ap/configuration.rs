@@ -75,9 +75,9 @@ impl Ap {
             owe: false,
             sa_query_id: 0,
             pmksa_cache: HashMap::new(),
-            pending_anonce: HashMap::new(),
             maintenance_deadline: None,
             eapol_deadlines: BinaryHeap::new(),
+            eapol_timer_generation: 0,
             removed_stations: Vec::new(),
             key_install_stations: Vec::new(),
             key_ready_stations: Vec::new(),
@@ -213,6 +213,14 @@ impl Ap {
             self.eapol_replay_counter = 1;
         }
         self.eapol_replay_counter
+    }
+
+    pub(super) fn next_eapol_timer_generation(&mut self) -> u64 {
+        self.eapol_timer_generation = self.eapol_timer_generation.wrapping_add(1);
+        if self.eapol_timer_generation == 0 {
+            self.eapol_timer_generation = 1;
+        }
+        self.eapol_timer_generation
     }
 
     pub(super) fn next_group_pn(&mut self) -> Option<u64> {
@@ -519,6 +527,11 @@ impl Ap {
         self.mgmt_rx_link = link_id;
     }
 
+    /// The affiliated link of the management frame being handled, if any.
+    pub fn mgmt_rx_link(&self) -> Option<u8> {
+        self.mgmt_rx_link
+    }
+
     /// The group key handed to `sta` in its 4-way handshake — the station's own
     /// GTK in `per_sta_vif` mode, otherwise the BSS-wide GTK.
     pub fn station_gtk(&self, sta: &[u8; 6]) -> [u8; 16] {
@@ -559,6 +572,7 @@ impl Ap {
     /// Both arrays use the kernel's PN0..PN5 byte order. GTK RSC is encoded as
     /// the little-endian 48-bit value in EAPOL-Key; the IGTK KDE carries those
     /// six bytes verbatim as its IPN.
+    #[cfg(target_os = "linux")]
     pub(crate) fn set_station_vlan_group_sequences(
         &mut self,
         sta: &[u8; 6],
@@ -616,6 +630,7 @@ impl Ap {
     /// Once its first station is bound, `wpa_group_ensure_init()` generates new
     /// GTK/IGTK material in the alternate slots 2/5 before message 1. Returning
     /// `false` means this AP_VLAN was already initialized.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn initialize_station_vlan_group(&mut self, sta: &[u8; 6]) -> bool {
         if !self.per_sta_vif {
             return false;

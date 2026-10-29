@@ -236,6 +236,25 @@ pub(super) fn route_outputs(
     environment: RouteEnvironment<'_>,
 ) {
     let RouteEnvironment { topology, notifier } = environment;
+    for sta in ap.pending_removed_stations().to_vec() {
+        if station_state.is_retiring(&sta) {
+            continue;
+        }
+        if station_state.is_authorized(&sta) {
+            if let Some(kernel_addr) = station_state.kernel_address(&sta) {
+                nl_clear_authorized(
+                    &mut io.commands,
+                    io.family,
+                    topology.wdev,
+                    &kernel_addr,
+                    station_state.total_flags(&sta).unwrap_or(0)
+                        & !(1u32 << NL80211_STA_FLAG_AUTHORIZED),
+                );
+            }
+        }
+        station_state.begin_retirement(sta);
+        vlan.begin_retirement(&sta, Instant::now());
+    }
     for f in &out.frames {
         let Some(body) = dot11::strip_radiotap(f) else {
             continue;
@@ -576,7 +595,15 @@ pub(super) fn route_outputs(
             // source (addr2 TA + addr3 BSSID) from the canonical `bssid` to that
             // link's BSSID so the client sees the response from the address it
             // targeted.
-            let (tfreq, tlink) = topology.route(ap, &d.addr1);
+            // A Probe Response describes, and must leave on, the link its
+            // request arrived on. Probes do not update `station_links`: a
+            // scanning client's probe says nothing about the link it is
+            // authenticating or associated on.
+            let (tfreq, tlink) = ap
+                .mgmt_rx_link()
+                .filter(|_| d.subtype() == dot11::SUBTYPE_PROBE_RESP)
+                .and_then(|link_id| topology.route_on_link(link_id))
+                .unwrap_or_else(|| topology.route(ap, &d.addr1));
             let kernel_owns_protection = d.protected();
             let pairwise_cipher = ap.station_pairwise_cipher(&sta_addr);
             let mut tx =

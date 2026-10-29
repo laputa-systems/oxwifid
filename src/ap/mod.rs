@@ -24,8 +24,8 @@ pub(crate) use station::PreparedCredentials;
 pub use station::{CredentialEntry, Station};
 
 use runtime::{
-    AsyncSae, PendingHandshake, PendingSaeCommit, PmksaEntry, RequestRate, SaeCommitJob,
-    SaeCommitOutcome, SaeCommitResult,
+    AsyncSae, PendingSaeCommit, PmksaEntry, RequestRate, SaeCommitJob, SaeCommitOutcome,
+    SaeCommitResult,
 };
 use station::PtkCandidate;
 
@@ -66,11 +66,6 @@ const MAX_EAPOL_RETRIES: u8 = 3;
 /// reconnect is delayed by ~1 s rather than blocked; if it answers, the spoofed
 /// frame is discarded without disturbing the session.
 const SA_QUERY_TIMEOUT: Duration = Duration::from_millis(1024);
-
-/// How long an unconsumed message-1 ANonce/replay pair is held for a reconnecting
-/// station. The pair is destroyed as soon as message 2 verifies, before either
-/// peer can install the PTK.
-const ANONCE_HOLD: Duration = Duration::from_secs(10);
 
 /// Cap on the PMKSA (fast-reconnect PMK) cache. reference AP bounds + expires these;
 /// we cap the size so the cache can't grow without bound over a long uptime with

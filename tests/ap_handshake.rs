@@ -88,6 +88,7 @@ fn full_handshake_matches_reference() {
         Some(expected_tk.as_slice()),
         "valid m2 exposes the PTK candidate for driver installation"
     );
+    assert_eq!(ap.station_pairwise_key(&sta), None);
     assert_eq!(
         ap.drain_key_install_stations(),
         vec![sta],
@@ -104,6 +105,7 @@ fn full_handshake_matches_reference() {
         ap.is_associated(&sta),
         "station must be associated after verified m4"
     );
+    assert_eq!(ap.station_pairwise_key(&sta), Some(expected_tk.as_slice()));
     assert_eq!(
         ap.drain_key_ready_stations(),
         vec![sta],

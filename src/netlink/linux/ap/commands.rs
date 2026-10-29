@@ -1012,6 +1012,81 @@ pub(super) fn radar_event(attrs: &[(u16, &[u8])]) -> Option<u32> {
         .map(|b| u32::from_ne_bytes(b.try_into().unwrap()))
 }
 
+/// `enum nl80211_chan_width` value for an 80+80 MHz chandef.
+const NL80211_CHAN_WIDTH_80P80: u32 = 4;
+
+pub(super) fn channel_width_mhz(nl_width: u32) -> Option<u16> {
+    match nl_width {
+        0 | NL80211_CHAN_WIDTH_20 => Some(20),
+        NL80211_CHAN_WIDTH_40 => Some(40),
+        NL80211_CHAN_WIDTH_80 | NL80211_CHAN_WIDTH_80P80 => Some(80),
+        NL80211_CHAN_WIDTH_160 => Some(160),
+        NL80211_CHAN_WIDTH_320 => Some(320),
+        _ => None,
+    }
+}
+
+/// Frequency span `[low, high)` in MHz of one chandef segment.
+pub(super) fn chandef_span(center_frequency: u32, width_mhz: u16) -> (u32, u32) {
+    let half = u32::from(width_mhz.max(20)) / 2;
+    (
+        center_frequency.saturating_sub(half),
+        center_frequency + half,
+    )
+}
+
+/// Frequency span occupied by one BSS link's current operating channel.
+pub(super) fn link_span(link: &crate::ap::MldLink) -> (u32, u32) {
+    let center_frequency = if link.width >= 40 {
+        dot11::channel_to_center_freq(
+            dot11::center_channel(link.channel, link.width, link.band6),
+            link.band6,
+        )
+    } else if link.band6 {
+        5950 + 5 * u32::from(link.channel)
+    } else {
+        msg::freq_for_channel(link.channel)
+    };
+    chandef_span(center_frequency, link.width)
+}
+
+/// Whether a `RADAR_DETECT` event concerns a channel occupying `span`.
+///
+/// cfg80211 multicasts radar detection without a netdev (only CAC events name
+/// one), so every radio's listener receives every radar event, including those
+/// from background (off-channel) detection. Match by wiphy, then by overlap
+/// with the event's chandef. An event without a chandef cannot be localized
+/// and is treated as covering every channel of its wiphy.
+pub(super) fn radar_event_covers(
+    attrs: &[(u16, &[u8])],
+    wiphy: Option<u32>,
+    span: (u32, u32),
+) -> bool {
+    let event_wiphy = msg::find_attr(attrs, NL80211_ATTR_WIPHY).and_then(native_u32);
+    if wiphy
+        .zip(event_wiphy)
+        .is_some_and(|(ours, event)| ours != event)
+    {
+        return false;
+    }
+    let attr = |kind| msg::find_attr(attrs, kind).and_then(native_u32);
+    let Some(center1) = attr(NL80211_ATTR_CENTER_FREQ1).or_else(|| attr(NL80211_ATTR_WIPHY_FREQ))
+    else {
+        return true;
+    };
+    let width_attr = attr(NL80211_ATTR_CHANNEL_WIDTH);
+    let width = width_attr.and_then(channel_width_mhz).unwrap_or(20);
+    let mut segments = vec![chandef_span(center1, width)];
+    if width_attr == Some(NL80211_CHAN_WIDTH_80P80) {
+        if let Some(center2) = attr(NL80211_ATTR_CENTER_FREQ2) {
+            segments.push(chandef_span(center2, 80));
+        }
+    }
+    segments
+        .iter()
+        .any(|&(low, high)| low < span.1 && span.0 < high)
+}
+
 pub(super) fn pre_cac_scan_message(
     family: u16,
     seq: u32,
@@ -1149,15 +1224,18 @@ pub(super) fn radar_detect_message(
 /// Run the Channel Availability Check on a DFS channel: ask the kernel to start
 /// radar detection, then block until it reports CAC finished (channel clear) —
 /// the kernel won't let us `START_AP` on a radar channel before this. ~60 s.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn do_cac(
     sock: &mut NetlinkSocket,
     family: u16,
     ifindex: u32,
+    wiphy: Option<u32>,
     freq: u32,
     chan_width: u32,
     center_freq1: u32,
     link_id: Option<u8>,
 ) -> io::Result<()> {
+    let cac_span = chandef_span(center_freq1, channel_width_mhz(chan_width).unwrap_or(20));
     let seq = sock.next_seq();
     sock.request_ack(radar_detect_message(
         family,
@@ -1193,6 +1271,19 @@ pub(super) fn do_cac(
                 .and_then(|value| value.first())
                 .copied();
             if link_id.is_some() && event_link.is_some() && event_link != link_id {
+                continue;
+            }
+            // CAC events name their netdev; another radio's CAC completing
+            // must not end this one's wait.
+            if msg::find_attr(&attrs, NL80211_ATTR_IFINDEX)
+                .and_then(native_u32)
+                .is_some_and(|event_ifindex| event_ifindex != ifindex)
+            {
+                continue;
+            }
+            if radar_event(&attrs) == Some(NL80211_RADAR_DETECTED)
+                && !radar_event_covers(&attrs, wiphy, cac_span)
+            {
                 continue;
             }
             match radar_event(&attrs) {
@@ -1577,5 +1668,75 @@ mod station_authorization_tests {
             None,
             "group-key and PTK-rekey EAPOL is protected under the installed PTK"
         );
+    }
+}
+
+#[cfg(test)]
+mod radar_event_tests {
+    use super::*;
+
+    fn link(channel: u8, width: u16) -> crate::ap::MldLink {
+        crate::ap::MldLink {
+            link_id: 0,
+            mac: [0x02, 0, 0, 0, 0, 1],
+            channel,
+            width,
+            band6: false,
+        }
+    }
+
+    fn covers(event: &[(u16, u32)], wiphy: Option<u32>, link: &crate::ap::MldLink) -> bool {
+        let bytes: Vec<(u16, [u8; 4])> = event
+            .iter()
+            .map(|(kind, value)| (*kind, value.to_ne_bytes()))
+            .collect();
+        let attrs: Vec<(u16, &[u8])> = bytes
+            .iter()
+            .map(|(kind, value)| (*kind, value.as_slice()))
+            .collect();
+        radar_event_covers(&attrs, wiphy, link_span(link))
+    }
+
+    #[test]
+    fn radar_on_another_wiphy_is_ignored() {
+        // Radar events carry no IFINDEX; another radio's detection on the same
+        // channel numbers must not stop this one.
+        let event = [
+            (NL80211_ATTR_WIPHY, 1),
+            (NL80211_ATTR_WIPHY_FREQ, 5500),
+            (NL80211_ATTR_CHANNEL_WIDTH, NL80211_CHAN_WIDTH_80),
+            (NL80211_ATTR_CENTER_FREQ1, 5530),
+        ];
+        assert!(!covers(&event, Some(0), &link(100, 80)));
+        assert!(covers(&event, Some(1), &link(100, 80)));
+    }
+
+    #[test]
+    fn radar_must_overlap_the_operating_channel() {
+        // Same wiphy (e.g. background/zero-wait detection or a multi-radio
+        // wiphy): channel 52-64 radar leaves a channel 149 BSS alone.
+        let event = [
+            (NL80211_ATTR_WIPHY, 0),
+            (NL80211_ATTR_WIPHY_FREQ, 5260),
+            (NL80211_ATTR_CHANNEL_WIDTH, NL80211_CHAN_WIDTH_80),
+            (NL80211_ATTR_CENTER_FREQ1, 5290),
+        ];
+        assert!(!covers(&event, Some(0), &link(149, 80)));
+        assert!(!covers(&event, Some(0), &link(36, 80)));
+        assert!(covers(&event, Some(0), &link(64, 20)));
+        assert!(covers(&event, None, &link(52, 160)));
+    }
+
+    #[test]
+    fn radar_on_the_second_80p80_segment_counts() {
+        let event = [
+            (NL80211_ATTR_WIPHY, 0),
+            (NL80211_ATTR_WIPHY_FREQ, 5180),
+            (NL80211_ATTR_CHANNEL_WIDTH, 4),
+            (NL80211_ATTR_CENTER_FREQ1, 5210),
+            (NL80211_ATTR_CENTER_FREQ2, 5530),
+        ];
+        assert!(covers(&event, Some(0), &link(104, 20)));
+        assert!(!covers(&event, Some(0), &link(149, 80)));
     }
 }

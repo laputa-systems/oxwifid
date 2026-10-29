@@ -2,15 +2,33 @@ use super::*;
 
 // Hot-path nl80211 event dispatch and protocol timers.
 
-fn channel_width_mhz(nl_width: u32) -> Option<u16> {
-    match nl_width {
-        0 | NL80211_CHAN_WIDTH_20 => Some(20),
-        NL80211_CHAN_WIDTH_40 => Some(40),
-        NL80211_CHAN_WIDTH_80 => Some(80),
-        NL80211_CHAN_WIDTH_160 => Some(160),
-        NL80211_CHAN_WIDTH_320 => Some(320),
-        _ => None,
+/// 802.11 reason 7: Class 3 frame received from nonassociated STA.
+const WLAN_REASON_CLASS3_FRAME_FROM_NONASSOC_STA: u16 = 7;
+
+/// Minimum spacing between class-3 Deauthentications to one address. Every
+/// Data frame from such a client produces an event; one Deauth per interval is
+/// enough to make it re-check its association.
+const CLASS3_DEAUTH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Whether a received management frame may (re)define the link that a
+/// station's management and EAPOL traffic is routed on.
+///
+/// Only Authentication and (Re)Association Requests select a link: they name
+/// the affiliated BSS the client is joining. A Probe Request is a scan on
+/// whatever channel the client happens to visit; letting it move the route
+/// sends the next Authentication/Association Response or EAPOL message to a
+/// channel a legacy client is not listening on. Once a PMF association is
+/// established, only kernel-verified (Protected) frames may move it, so an
+/// unprotected forgery cannot redirect the SA Query it provokes.
+fn may_update_mld_station_route(frame_control: [u8; 2], established_pmf: bool) -> bool {
+    if frame_control[1] & dot11::FC_PROTECTED != 0 {
+        return true;
     }
+    !established_pmf
+        && matches!(
+            frame_control[0] >> 4,
+            dot11::SUBTYPE_AUTH | dot11::SUBTYPE_ASSOC_REQ | dot11::SUBTYPE_REASSOC_REQ
+        )
 }
 
 fn finalize_successful_association(
@@ -50,6 +68,7 @@ fn finalize_successful_association(
 impl RadioRuntime {
     pub(super) fn receive_events(&mut self) -> io::Result<()> {
         let ifindex = self.topology.ifindex;
+        let mut class3_peers = Vec::new();
         // Management frames (auth/assoc) and EAPOL (control port over nl80211)
         // arrive on the event socket. Poll at 20 ms so the tick() below can fire
         // the 100-ms first EAPOL retransmit promptly on an idle loop.
@@ -272,26 +291,62 @@ impl RadioRuntime {
                 // must vacate the channel within the regulatory move time.
                 if parsed.genl_cmd() == Some(NL80211_CMD_RADAR_DETECT) {
                     if radar_event(&attrs) == Some(NL80211_RADAR_DETECTED) {
+                        // cfg80211 multicasts radar detection without a netdev,
+                        // so the IFINDEX filter above admits radar from every
+                        // radio (and from background/off-channel detection).
+                        // Act only on radar covering one of this BSS's links.
+                        let links = self.ap.active_mld_links();
+                        let affected: Vec<&crate::ap::MldLink> = links
+                            .iter()
+                            .filter(|link| {
+                                radar_event_covers(&attrs, self.topology.wiphy, link_span(link))
+                            })
+                            .collect();
+                        let Some(first) = affected.first() else {
+                            eprintln!(
+                                "netlink AP: ignoring radar event wiphy={:?} freq={:?} MHz: not on this BSS's channels",
+                                msg::find_attr(&attrs, NL80211_ATTR_WIPHY).and_then(native_u32),
+                                msg::find_attr(&attrs, NL80211_ATTR_WIPHY_FREQ)
+                                    .and_then(native_u32),
+                            );
+                            continue;
+                        };
                         if self.topology.dfs_offload {
                             eprintln!(
                                 "netlink AP: radar detected; driver DFS offload owns the channel move"
                             );
                             continue;
                         }
-                        let fallback = fallback_channel(self.topology.channel);
+                        let fallback = fallback_channel(first.channel);
                         eprintln!(
-                        "netlink AP: RADAR DETECTED on {} MHz — vacating (DFS); restart on non-DFS channel {fallback}",
-                        self.topology.frequency,
-                    );
-                        let seq = self.io.commands.next_seq();
-                        let _ = self.io.commands.request_ack(
-                            GenlMessage::new(self.io.family, NL80211_CMD_STOP_AP, 0, seq)
-                                .attr(Attr::u32(NL80211_ATTR_IFINDEX, ifindex)),
+                            "netlink AP: RADAR DETECTED on channel {} link={:?} — vacating (DFS); restart on non-DFS channel {fallback}",
+                            first.channel,
+                            self.ap.mld.then_some(first.link_id),
                         );
+                        // STOP_AP without MLO_LINK_ID stops link 0 of an MLD,
+                        // which need not be the link on the radar channel.
+                        for link in &affected {
+                            let seq = self.io.commands.next_seq();
+                            let mut stop =
+                                GenlMessage::new(self.io.family, NL80211_CMD_STOP_AP, 0, seq)
+                                    .attr(Attr::u32(NL80211_ATTR_IFINDEX, ifindex));
+                            if self.ap.mld {
+                                stop = stop.attr(Attr::u8(NL80211_ATTR_MLO_LINK_ID, link.link_id));
+                            }
+                            let _ = self.io.commands.request_ack(stop);
+                        }
                         return Err(io::Error::other(format!(
-                        "radar detected on channel {}; vacated — restart on non-DFS channel {fallback}",
-                        self.topology.channel,
-                    )));
+                            "radar detected on channel {}; vacated — restart on non-DFS channel {fallback}",
+                            first.channel,
+                        )));
+                    }
+                    continue;
+                }
+                if parsed.genl_cmd() == Some(NL80211_CMD_UNEXPECTED_FRAME) {
+                    if let Some(peer) = msg::find_attr(&attrs, NL80211_ATTR_MAC)
+                        .and_then(|mac| <Mac>::try_from(mac).ok())
+                    {
+                        class3_peers.push(peer);
                     }
                     continue;
                 }
@@ -338,10 +393,10 @@ impl RadioRuntime {
                             }
                             eprintln!("netlink AP: MLD frame head={head}");
                         }
-                        // MLD RX translation: learn which link the client is on
-                        // and rewrite the target link-BSSID (addr1 RA + addr3
-                        // BSSID) to the canonical `bssid` so the single-address
-                        // `Ap` matches it. ath12k does not consistently attach
+                        // MLD RX translation: identify the receive link and
+                        // rewrite the target link-BSSID (addr1 RA + addr3 BSSID)
+                        // to the canonical `bssid` so the single-address `Ap`
+                        // matches it. ath12k does not consistently attach
                         // MLO_LINK_ID to pre-association management frames, so
                         // fall back to the link BSSID and event frequency instead
                         // of silently dropping a valid Authentication request.
@@ -392,16 +447,33 @@ impl RadioRuntime {
                             self.ap.set_mgmt_rx_link(Some(lid));
                             let mut client = [0u8; 6];
                             client.copy_from_slice(&fbytes[10..16]);
-                            // reference AP translates every address belonging to the
-                            // peer MLD back to the association station before
-                            // running its MLME. Without this, an iPhone that
-                            // later uses its MLD MAC (or partner-link MAC) is
-                            // mistaken for a new station and the live AP_VLAN is
-                            // repeatedly destroyed and recreated.
+                            // Record the route under the shared protocol
+                            // engine's canonical station identity. Do not
+                            // rewrite the peer address here: `Ap` resolves MLD
+                            // aliases once for every transport while retaining
+                            // the original header for userspace CCMP/GCMP AAD.
                             let core_client =
                                 self.ap.station_link_for_peer(&client).unwrap_or(client);
-                            self.topology.station_links.insert(core_client, lid);
-                            fbytes[10..16].copy_from_slice(&core_client);
+                            // The Protected bit on a kernel-delivered management
+                            // event means mac80211 has already authenticated it.
+                            // Never let an unprotected Auth/Assoc/Probe carrying
+                            // a live PMF station's MLD or link address redirect
+                            // that station's persistent TX route. Otherwise the
+                            // required SA Query is sent on the attacker's link,
+                            // the real station cannot answer, and the spoofed
+                            // frame still becomes a deauthentication primitive.
+                            let established_pmf = self.ap.is_associated(&core_client)
+                                && self.ap.station_uses_pmf(&core_client);
+                            if may_update_mld_station_route([fbytes[0], fbytes[1]], established_pmf)
+                            {
+                                let (ap, stations) = (&self.ap, &self.stations);
+                                self.topology.prune_station_links(|mac| {
+                                    ap.station_link_for_peer(mac).is_some()
+                                        || stations.peers.contains_key(mac)
+                                        || stations.pending_assoc.contains_key(mac)
+                                });
+                                self.topology.station_links.insert(core_client, lid);
+                            }
                             fbytes[4..10].copy_from_slice(&self.bssid);
                             fbytes[16..22].copy_from_slice(&self.bssid);
                         }
@@ -544,8 +616,93 @@ impl RadioRuntime {
                 );
             }
         }
+        for peer in class3_peers {
+            self.reject_class3_frame(peer);
+        }
 
         Ok(())
+    }
+
+    /// Answer a Data/PS-Poll frame from a station that mac80211 does not
+    /// consider associated, as reference AP's ieee802_11_rx_from_unknown() does.
+    ///
+    /// The typical sender survived an AP restart or a kernel station loss and
+    /// still believes it is associated. A PMF client ignores the unprotected
+    /// startup broadcast Deauth; reason 7 addressed to it starts its SA Query,
+    /// which cannot be answered without the old keys, so it rejoins promptly
+    /// instead of sitting on a dead association until its own timeout.
+    fn reject_class3_frame(&mut self, peer: Mac) {
+        if peer[0] & 0x01 != 0
+            || peer == [0; 6]
+            || peer == self.bssid
+            || peer == self.ap.mld_mac
+            || self
+                .topology
+                .links
+                .values()
+                .any(|(link_mac, _)| *link_mac == peer)
+        {
+            return;
+        }
+        // Any protocol state means the client is joining (or the event raced
+        // a fresh association); the join's own timers own recovery there and
+        // an unsolicited Deauth would abort it. The reference AP likewise
+        // ignores a station whose Association Response awaits TX status.
+        if self.ap.station_link_for_peer(&peer).is_some()
+            || self.stations.pending_assoc.contains_key(&peer)
+        {
+            return;
+        }
+        let now = Instant::now();
+        self.class3_deauths
+            .retain(|_, sent| now.duration_since(*sent) < CLASS3_DEAUTH_INTERVAL);
+        if self.class3_deauths.contains_key(&peer) {
+            return;
+        }
+        self.class3_deauths.insert(peer, now);
+
+        // The event names no link. A legacy client listens only on the link it
+        // believes it is associated with, so use its last known link and
+        // otherwise address every affiliated link.
+        let targets: Vec<(Mac, u32, Option<u8>)> = if !self.ap.mld {
+            vec![(self.bssid, self.topology.frequency, None)]
+        } else {
+            let known = self
+                .topology
+                .station_links
+                .get(&peer)
+                .and_then(|link_id| self.topology.links.get_key_value(link_id));
+            let mut links: Vec<(&u8, &(Mac, u32))> = match known {
+                Some(link) => vec![link],
+                None => self.topology.links.iter().collect(),
+            };
+            links.sort_unstable_by_key(|(link_id, _)| **link_id);
+            links
+                .into_iter()
+                .map(|(link_id, (link_mac, frequency))| (*link_mac, *frequency, Some(*link_id)))
+                .collect()
+        };
+        for &(bssid, frequency, link_id) in &targets {
+            let deauth =
+                dot11::build_deauth(&bssid, &peer, WLAN_REASON_CLASS3_FRAME_FROM_NONASSOC_STA);
+            nl_send_mgmt(
+                &mut self.io.events,
+                self.io.family,
+                self.topology.wdev,
+                frequency,
+                &deauth,
+                link_id,
+            );
+        }
+        eprintln!(
+            "netlink AP: class-3 frame from nonassociated {}; sent Deauth reason {} on links {:?}",
+            crate::util::bytes_to_mac(&peer),
+            WLAN_REASON_CLASS3_FRAME_FROM_NONASSOC_STA,
+            targets
+                .iter()
+                .map(|(_, _, link_id)| *link_id)
+                .collect::<Vec<_>>(),
+        );
     }
 
     pub(super) fn release_stalled_association(&mut self) {
@@ -625,6 +782,52 @@ impl RadioRuntime {
                     notifier: self.notifier.as_ref(),
                 },
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_update_mld_station_route;
+    use crate::frames::{
+        FC_PROTECTED, SUBTYPE_ACTION, SUBTYPE_ASSOC_REQ, SUBTYPE_AUTH, SUBTYPE_PROBE_REQ,
+        SUBTYPE_REASSOC_REQ,
+    };
+
+    fn unprotected(subtype: u8) -> [u8; 2] {
+        [subtype << 4, 0]
+    }
+
+    #[test]
+    fn only_authenticated_management_can_move_an_established_pmf_route() {
+        assert!(!may_update_mld_station_route(
+            unprotected(SUBTYPE_AUTH),
+            true
+        ));
+        assert!(may_update_mld_station_route(
+            [SUBTYPE_ACTION << 4, FC_PROTECTED],
+            true,
+        ));
+        assert!(may_update_mld_station_route(
+            unprotected(SUBTYPE_AUTH),
+            false
+        ));
+    }
+
+    #[test]
+    fn only_join_requests_select_an_unprotected_route() {
+        // A scanning client probes partner links; that must not redirect the
+        // Authentication/Association Responses and EAPOL of its actual join.
+        assert!(!may_update_mld_station_route(
+            unprotected(SUBTYPE_PROBE_REQ),
+            false
+        ));
+        assert!(!may_update_mld_station_route(
+            unprotected(SUBTYPE_ACTION),
+            false
+        ));
+        for subtype in [SUBTYPE_AUTH, SUBTYPE_ASSOC_REQ, SUBTYPE_REASSOC_REQ] {
+            assert!(may_update_mld_station_route(unprotected(subtype), false));
         }
     }
 }

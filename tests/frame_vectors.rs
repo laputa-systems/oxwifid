@@ -1368,6 +1368,8 @@ fn parse_auth_req() {
 fn station_management_requests_never_set_ds_bits() {
     let bssid = mac6("02:00:00:00:00:00");
     let sta = mac6("02:00:00:00:ab:cd");
+    let sta_mld = mac6("02:00:00:00:ab:c0");
+    let sta_link1 = mac6("02:00:00:00:ab:ce");
     let ssid = b"turtlenet";
     let pmkid = [0x42; 16];
     let requests = [
@@ -1377,6 +1379,17 @@ fn station_management_requests_never_set_ds_bits() {
         dot11::build_assoc_req_sae(&bssid, &sta, ssid, 16),
         dot11::build_assoc_req_owe(&bssid, &sta, ssid, &[], 16),
         dot11::build_assoc_req_pmkid(&bssid, &sta, ssid, &pmkid, 16),
+        dot11::build_assoc_req_mld(&bssid, &sta, &sta_mld, &sta_link1, ssid, 16),
+        dot11::build_assoc_req_mld_pmkid_for_cipher(
+            &bssid,
+            &sta,
+            &sta_mld,
+            &sta_link1,
+            ssid,
+            &pmkid,
+            16,
+            dot11::DataCipher::Ccmp256,
+        ),
     ];
 
     for request in requests {
@@ -1386,6 +1399,53 @@ fn station_management_requests_never_set_ds_bits() {
             "ToDS/FromDS are invalid on Authentication and Association management frames"
         );
     }
+}
+
+#[test]
+fn mld_pmksa_assoc_retains_mld_identity_pmkid_and_cipher() {
+    let bssid = mac6("02:00:00:00:10:01");
+    let sta = mac6("02:00:00:00:50:01");
+    let sta_mld = mac6("02:00:00:00:50:00");
+    let sta_link1 = mac6("02:00:00:00:50:11");
+    let pmkid = [0x42; 16];
+    let request = dot11::build_assoc_req_mld_pmkid_for_cipher(
+        &bssid,
+        &sta,
+        &sta_mld,
+        &sta_link1,
+        b"turtlenet",
+        &pmkid,
+        16,
+        dot11::DataCipher::Ccmp256,
+    );
+    let frame = dot11::Dot11::parse(&request).expect("MLD PMKSA association parses");
+    let ies = &frame.body[4..];
+    assert_eq!(dot11::parse_mld_mac(ies), Some(sta_mld));
+    let rsn = dot11::find_ie_strict(ies, 48)
+        .expect("valid association IEs")
+        .expect("RSN element");
+    assert_eq!(dot11::parse_rsn_pmkids(rsn), Some(vec![pmkid]));
+    assert!(dot11::validate_assoc_rsn_for_cipher(
+        rsn,
+        dot11::SecurityMode::Wpa3Sae,
+        dot11::DataCipher::Ccmp256,
+    )
+    .is_ok());
+}
+
+#[test]
+fn single_link_mld_assoc_retains_identity_without_partner_profile() {
+    let bssid = mac6("02:00:00:00:10:11");
+    let sta_link = mac6("02:00:00:00:50:11");
+    let sta_mld = mac6("02:00:00:00:50:00");
+    let request = dot11::build_assoc_req_mld_single(&bssid, &sta_link, &sta_mld, b"turtlenet", 16);
+    let frame = dot11::Dot11::parse(&request).expect("single-link MLD association parses");
+    let ies = &frame.body[4..];
+    assert_eq!(frame.addr1, bssid);
+    assert_eq!(frame.addr2, sta_link);
+    assert_eq!(dot11::parse_mld_mac(ies), Some(sta_mld));
+    assert_eq!(dot11::basic_mle_link_info_len(ies), Some(0));
+    assert!(dot11::parse_mld_link_profiles(ies).is_empty());
 }
 
 #[test]

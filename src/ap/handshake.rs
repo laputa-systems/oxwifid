@@ -3,8 +3,7 @@
 use super::*;
 
 impl Ap {
-    pub(super) fn handle_eapol(&mut self, frame: &dot11::Dot11, out: &mut Outgoing) {
-        let sta = frame.addr2;
+    pub(super) fn handle_eapol(&mut self, frame: &dot11::Dot11, sta: [u8; 6], out: &mut Outgoing) {
         if frame.addr1 != self.mac {
             return;
         }
@@ -45,10 +44,11 @@ impl Ap {
 
         if crate::util::netlink_debug_enabled() {
             eprintln!(
-                "AP: EAPOL rx from {} replay={} key_info=0x{:04x} ready={} anonce_set={} awaiting_m4={} rekey={}",
+                "AP: EAPOL rx from {} replay={} key_info=0x{:04x} key_length={} ready={} anonce_set={} awaiting_m4={} rekey={}",
                 crate::util::bytes_to_mac(&sta),
                 ek.key_replay_counter,
                 ek.key_info,
+                ek.key_length,
                 ready,
                 anonce.is_some(),
                 awaiting_m4,
@@ -199,9 +199,6 @@ impl Ap {
                     self.events.push(ApEvent::Connected { mac });
                     self.key_ready_stations.push(sta);
                 }
-                // 4-way complete: release the held ANonce so any *future*
-                // reassociation derives a fresh one (KRACK-safe rekey).
-                self.pending_anonce.remove(&sta);
             }
             return;
         }
@@ -216,7 +213,9 @@ impl Ap {
         if ek.key_replay_counter != m1_replay {
             return;
         }
-        if !key_info_matches(ek.key_info, 0x0108 | version) || ek.key_length != 0 {
+        if !key_info_matches(ek.key_info, 0x0108 | version)
+            || (ek.key_length != 0 && usize::from(ek.key_length) != pairwise_cipher.key_len())
+        {
             return;
         }
 
@@ -418,12 +417,6 @@ impl Ap {
         }
         m2_key_data.zeroize();
 
-        // The first valid M2 consumes the cross-reassociation M1 hold and gets a
-        // fresh M3 replay counter. Changed-SNonce retries remain inside this same
-        // 4-way and reuse that M3 counter, matching reference AP retry1c/1d.
-        if !awaiting_m4 {
-            self.pending_anonce.remove(&sta);
-        }
         let m3_replay = if awaiting_m4 {
             eapol_replay
         } else {

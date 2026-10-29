@@ -67,8 +67,11 @@ impl Client {
     }
 
     pub(super) fn is_from_selected_ap(&self, frame: &dot11::Dot11) -> bool {
-        self.bssid
-            .is_some_and(|bssid| frame.addr2 == bssid && frame.addr3 == bssid)
+        self.bssid.is_some_and(|bssid| {
+            let ap_mld = self.ap_mld_mac.unwrap_or(bssid);
+            (frame.addr2 == bssid || frame.addr2 == ap_mld)
+                && (frame.addr3 == bssid || frame.addr3 == ap_mld)
+        })
     }
 
     pub(super) fn reset_session_keys(&mut self) {

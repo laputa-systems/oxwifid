@@ -40,13 +40,6 @@ impl Drop for PmksaEntry {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct PendingHandshake {
-    pub(super) anonce: [u8; 32],
-    pub(super) replay_counter: u64,
-    pub(super) created_at: Instant,
-}
-
 pub(super) struct SaeCommitJob {
     pub(super) id: u64,
     pub(super) sta: [u8; 6],

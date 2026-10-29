@@ -8,10 +8,19 @@
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::OnceLock;
 use std::time::Duration;
+
+/// Longest the radio loop waits for association-time data-path preparation.
+/// On timeout the station's Connected event re-runs the helper, queued behind
+/// the job that timed out.
+const PREPARE_DATA_PATH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Longest an event's API delivery waits for its helper job.
+const HELPER_RESULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 use serde_json::{json, Value};
 
@@ -88,13 +97,61 @@ pub struct SprNotifier {
 
 struct SprNotification {
     event: SprEvent,
-    run_dhcp_helper: bool,
+    /// Completion of this event's helper job, which API delivery follows.
+    helper_result: Option<Receiver<io::Result<bool>>>,
+}
+
+struct HelperJob {
+    helper: PathBuf,
+    event: SprEvent,
+    result: Sender<io::Result<bool>>,
+}
+
+/// The process-wide DHCP/XDP helper queue.
+///
+/// The helper's `add` and `remove` both delete every `dhcp_access` element
+/// matching the interface OR the MAC, so the final state depends on execution
+/// order. A reconnect's association-time `add` must not overtake the previous
+/// session's `remove`, or that late `remove` revokes the new authorization and
+/// the client associates without DHCP. The same holds across radios when a
+/// client moves between them, and across AP_VLAN names reused by a new
+/// station. Every radio therefore submits helper work here, in the order it
+/// decides on it, and a single thread runs the jobs in that order.
+fn helper_queue() -> &'static Sender<HelperJob> {
+    static QUEUE: OnceLock<Sender<HelperJob>> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<HelperJob>();
+        let _ = std::thread::Builder::new()
+            .name("rustap-dhcp-helper".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let _ = job.result.send(run_dhcp_helper(&job.helper, &job.event));
+                }
+            });
+        tx
+    })
+}
+
+/// Queue one helper invocation behind every earlier one and return its result
+/// channel.
+fn submit_helper_job(helper: &Path, event: SprEvent) -> Receiver<io::Result<bool>> {
+    let (result, completion) = mpsc::channel();
+    let job = HelperJob {
+        helper: helper.to_path_buf(),
+        event,
+        result,
+    };
+    if let Err(mpsc::SendError(job)) = helper_queue().send(job) {
+        let _ = job
+            .result
+            .send(Err(io::Error::other("SPR DHCP/XDP helper worker stopped")));
+    }
+    completion
 }
 
 impl SprNotifier {
     pub fn new(socket_path: impl Into<PathBuf>, dhcp_helper: Option<PathBuf>) -> SprNotifier {
         let path = socket_path.into();
-        let worker_dhcp_helper = dhcp_helper.clone();
         let (tx, rx) = mpsc::sync_channel::<SprNotification>(64);
         let _ = std::thread::Builder::new()
             .name("rustap-spr-events".to_string())
@@ -102,17 +159,21 @@ impl SprNotifier {
                 while let Ok(notification) = rx.recv() {
                     let SprNotification {
                         event,
-                        run_dhcp_helper: should_run_dhcp_helper,
+                        helper_result,
                     } = notification;
-                    if should_run_dhcp_helper {
-                        if let Some(helper) = worker_dhcp_helper.as_ref() {
-                            match run_dhcp_helper(helper, &event) {
-                                Ok(true) if std::env::var_os("RUSTAP_SPR_DEBUG").is_some() => {
-                                    eprintln!("SPR DHCP/XDP helper completed")
-                                }
-                                Ok(_) => {}
-                                Err(e) => eprintln!("SPR DHCP/XDP helper failed: {e}"),
+                    // Like action.sh, report the event only after its helper
+                    // ran, and report it even if the helper failed.
+                    if let Some(completion) = helper_result {
+                        match completion.recv_timeout(HELPER_RESULT_TIMEOUT) {
+                            Ok(Ok(true)) if std::env::var_os("RUSTAP_SPR_DEBUG").is_some() => {
+                                eprintln!("SPR DHCP/XDP helper completed")
                             }
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => eprintln!("SPR DHCP/XDP helper failed: {e}"),
+                            Err(_) => eprintln!(
+                                "SPR DHCP/XDP helper did not finish within {} s",
+                                HELPER_RESULT_TIMEOUT.as_secs()
+                            ),
                         }
                     }
                     match put_event_with_retry(&path, &event) {
@@ -128,26 +189,46 @@ impl SprNotifier {
     }
 
     /// Prepare a newly-created AP_VLAN after publishing the station peer and
-    /// submitting its Authentication response. This is synchronous so the
-    /// following station-state transition cannot race ahead of bridge/XDP
-    /// setup.
+    /// submitting its Authentication response. This waits for completion so
+    /// the following station-state transition cannot race ahead of
+    /// bridge/XDP setup, and runs on the shared helper queue so it cannot
+    /// overtake an earlier disconnect's `remove`.
     pub fn prepare_data_path(&self, iface: &str, mac: &str) -> io::Result<bool> {
         let Some(helper) = self.dhcp_helper.as_ref() else {
             return Ok(false);
         };
-        run_dhcp_helper(
+        let completion = submit_helper_job(
             helper,
-            &SprEvent::Connected {
+            SprEvent::Connected {
                 iface: iface.to_string(),
                 mac: mac.to_string(),
             },
-        )
+        );
+        completion
+            .recv_timeout(PREPARE_DATA_PATH_TIMEOUT)
+            .unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "helper queue did not finish within {} ms",
+                        PREPARE_DATA_PATH_TIMEOUT.as_millis()
+                    ),
+                ))
+            })
     }
 
     fn enqueue(&self, event: SprEvent, run_dhcp_helper: bool) {
+        // Submit helper work now, not when the API worker reaches this event:
+        // its position in the helper queue must reflect this decision's order,
+        // independent of API latency or a full API queue.
+        let helper_result = self
+            .dhcp_helper
+            .as_ref()
+            .filter(|_| run_dhcp_helper && event.dhcp_helper_args().is_some())
+            .map(|helper| submit_helper_job(helper, event.clone()));
         match self.tx.try_send(SprNotification {
             event,
-            run_dhcp_helper,
+            helper_result,
         }) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => eprintln!("SPR event queue full; dropping event"),
@@ -170,9 +251,9 @@ impl SprNotifier {
 
 /// Reproduce wifid's action-script call to `spr_dhcp_helper`. The helper
 /// owns stale nft-map cleanup, generic-XDP attachment, and the new map element.
-/// Normal events use the background worker; association-time AP_VLAN
-/// preparation invokes this synchronously to retain bridge-add ordering
-/// relative to station publication.
+/// Only the shared helper queue calls this; association-time AP_VLAN
+/// preparation waits for its job to retain bridge-add ordering relative to
+/// station publication.
 /// A helper failure is reported but does not suppress the API event, matching
 /// action.sh (which continues to curl without `set -e`).
 fn run_dhcp_helper(helper: &PathBuf, event: &SprEvent) -> io::Result<bool> {
@@ -453,6 +534,52 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
             "add\nwlan3.4096\n02:00:00:00:00:01\nremove\nwlan3.4096\n02:00:00:00:00:01\n"
+        );
+        let _ = std::fs::remove_file(helper);
+        let _ = std::fs::remove_file(log);
+    }
+
+    #[test]
+    fn reconnect_preparation_cannot_overtake_an_earlier_disconnect() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir();
+        let helper = dir.join(format!("barely-ap-ordered-helper-{unique}.sh"));
+        let log = dir.join(format!("barely-ap-ordered-helper-{unique}.log"));
+        // A slow `remove` stands in for a backlogged SPR worker. Run directly,
+        // the reconnect's `add` would finish first and the late `remove`
+        // (which matches by MAC) would revoke it.
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = remove ] && sleep 0.3\nprintf '%s\\n' \"$@\" >> {:?}\n",
+                log
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Two radios: the client leaves one and joins the other.
+        let old_radio = SprNotifier::new(
+            dir.join(format!("barely-ap-unused-a-{unique}.sock")),
+            Some(helper.clone()),
+        );
+        let new_radio = SprNotifier::new(
+            dir.join(format!("barely-ap-unused-b-{unique}.sock")),
+            Some(helper.clone()),
+        );
+        let mac = "02:00:00:00:00:01";
+        old_radio.notify(SprEvent::Disconnected {
+            iface: "wlan3.4096".to_string(),
+            mac: mac.to_string(),
+        });
+        assert!(new_radio.prepare_data_path("wlan2.4096", mac).unwrap());
+
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!("remove\nwlan3.4096\n{mac}\nadd\nwlan2.4096\n{mac}\n")
         );
         let _ = std::fs::remove_file(helper);
         let _ = std::fs::remove_file(log);

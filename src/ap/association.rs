@@ -3,11 +3,15 @@
 use super::*;
 
 impl Ap {
-    pub(super) fn handle_assoc_req(&mut self, frame: &dot11::Dot11, out: &mut Outgoing) {
+    pub(super) fn handle_assoc_req(
+        &mut self,
+        frame: &dot11::Dot11,
+        sta: [u8; 6],
+        out: &mut Outgoing,
+    ) {
         if frame.addr1 != self.mac {
             return;
         }
-        let sta = frame.addr2;
         let reassoc = frame.subtype() == dot11::SUBTYPE_REASSOC_REQ;
         // File parsing/PBKDF2 for a requested reload runs off-thread. Do not
         // authenticate a new association against the superseded database while
@@ -252,6 +256,14 @@ impl Ap {
                 .map(|s| s.pmk.is_none())
                 .unwrap_or(true)
         {
+            // Status 53 explicitly tells the peer to discard the stale PMKSA
+            // and immediately retry with a full SAE exchange. Do not let this
+            // rejected request's association backoff suppress the fresh
+            // post-SAE Association Request; fast clients can complete SAE well
+            // inside BACKOFF and would otherwise lose their first valid retry.
+            if let Some(station) = self.stations.get_mut(&sta) {
+                station.last_assoc = None;
+            }
             let sc = self.next_sc();
             out.tx(dot11::build_assoc_resp_reject(
                 &self.mac,
@@ -414,45 +426,18 @@ impl Ap {
             return;
         }
 
-        // Prepare EAPOL message 1. The ANonce must stay STABLE for the whole of a
-        // station's *initial* 4-way — including across a deauthenticate+reconnect
-        // — so the client's Message 2 (keyed to whichever m1 it received) always
-        // verifies. A fresh ANonce per Association Request instead leaves us one
-        // ANonce ahead of a client that is still answering an earlier m1, which
-        // never converges (the ath12k livelock). Priority: (1) the ANonce already
-        // on a still-in-progress station, (2) the ANonce held for this MAC from a
-        // torn-down-but-incomplete handshake (`pending_anonce`), else a fresh one.
-        //
-        // Reuse is KRACK-safe because this ANonce/replay pair is consumed as soon
-        // as m2 verifies, before m3 can install a PTK at either peer.
-        let now = Instant::now();
-        self.pending_anonce
-            .retain(|_, pending| now.duration_since(pending.created_at) < ANONCE_HOLD);
         let existing_station = self
             .stations
             .get(&sta)
             .filter(|s| s.eapol_ready)
-            .and_then(|s| s.anonce.map(|anonce| (anonce, s.eapol_replay)));
-        let existing_pending = self
-            .pending_anonce
-            .get(&sta)
-            .map(|pending| (pending.anonce, pending.replay_counter));
-        let (anonce, m1_replay) = match existing_station.or(existing_pending) {
+            .and_then(|s| s.anonce.map(|anonce| (anonce, s.m1_replay)));
+        let (anonce, m1_replay) = match existing_station {
             Some(pending) => pending,
             None => (
                 self.test_anonce.unwrap_or_else(random_bytes::<32>),
                 self.next_eapol_replay(),
             ),
         };
-        self.pending_anonce.insert(
-            sta,
-            PendingHandshake {
-                anonce,
-                replay_counter: m1_replay,
-                created_at: now,
-            },
-        );
-        self.schedule_maintenance(now + ANONCE_HOLD);
         {
             let entry = self.stations.get_mut(&sta).unwrap();
             entry.anonce = Some(anonce);

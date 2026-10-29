@@ -300,7 +300,21 @@ impl Ap {
                 .mld
                 .then(|| self.stations.get(sta).and_then(|s| s.client_mld_mac))
                 .flatten();
+            if auth_mld
+                .zip(known_mld)
+                .is_some_and(|(claimed, known)| claimed != known)
+            {
+                self.record_failure(sta, crate::failures::FailureKind::Sae);
+                return;
+            }
             let peer_mld = auth_mld.or(known_mld);
+            if peer_mld
+                .as_ref()
+                .is_some_and(|mld| !self.peer_mld_identity_available(sta, mld))
+            {
+                self.record_failure(sta, crate::failures::FailureKind::Sae);
+                return;
+            }
             // Match reference AP's ap_sta_is_mld() split: an MLD AP still uses its
             // link address for a legacy station. The MLD address is an SAE
             // identity only when the peer's Authentication frame identifies
@@ -607,6 +621,17 @@ impl Ap {
             self.record_failure(&sta, crate::failures::FailureKind::Sae);
             return;
         };
+        // The PWE calculation may have run on a worker while another station
+        // completed association. Recheck address ownership before publishing
+        // the result so an obsolete job cannot create two owners for one MLD
+        // identity and divert data/control lookups from the live station.
+        if peer_mld
+            .as_ref()
+            .is_some_and(|mld| !self.peer_mld_identity_available(&sta, mld))
+        {
+            self.record_failure(&sta, crate::failures::FailureKind::Sae);
+            return;
+        }
         if !rejected_groups.is_empty() {
             eprintln!(
                 "AP: SAE H2E peer {} rejected groups {}; applying negotiated key salt",
@@ -655,10 +680,8 @@ impl Ap {
         let mut pmk = [0u8; 32];
         pmk.copy_from_slice(&sae.pmk);
         let now = Instant::now();
-        let entry = self
-            .stations
-            .entry(sta)
-            .or_insert_with(|| Station::new(sta));
+        self.disconnect(&sta, 0);
+        let mut entry = Station::new(sta);
         entry.sae = Some(*sae);
         entry.set_pmk(Some(pmk));
         pmk.zeroize();
@@ -673,6 +696,7 @@ impl Ap {
         entry.sae_resp = vec![commit.clone(), confirm.clone()];
         entry.sae_commit = commit_payload;
         entry.last_activity = now;
+        self.stations.insert(sta, entry);
         self.schedule_maintenance(now + SAE_AUTH_TIMEOUT);
         out.tx(commit);
         out.tx(confirm);

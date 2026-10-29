@@ -95,6 +95,15 @@ impl Client {
         self.ap_mld_mac = Some(ap_mld_mac);
     }
 
+    /// Enable an MLD station that negotiates only the selected association
+    /// link. The association still advertises the station MLD address and all
+    /// SAE/4-way key derivation continues to use the two MLD identities.
+    pub fn enable_single_link_mld(&mut self, mld_mac: [u8; 6], ap_mld_mac: [u8; 6]) {
+        self.mld_mac = Some(mld_mac);
+        self.link1_mac = None;
+        self.ap_mld_mac = Some(ap_mld_mac);
+    }
+
     /// Restrict association to one BSSID. A configured uplink must not silently
     /// roam to an arbitrary same-SSID BSS without an explicit selection policy.
     pub fn set_target_bssid(&mut self, bssid: [u8; 6]) {
