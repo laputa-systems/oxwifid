@@ -436,6 +436,141 @@ pub(super) fn finalize_associated_station(
     )
 }
 
+/// Delete a dynamically-created interface by ifindex. An already-absent
+/// interface is success so cleanup retries remain idempotent.
+pub(super) fn nl_del_iface(sock: &mut NetlinkSocket, family: u16, ifindex: u32) -> io::Result<()> {
+    let seq = sock.next_seq();
+    let m = GenlMessage::new(family, NL80211_CMD_DEL_INTERFACE, 0, seq)
+        .attr(Attr::u32(NL80211_ATTR_IFINDEX, ifindex));
+    match sock.request_ack(m) {
+        Err(error) if kernel_object_is_absent(&error) => Ok(()),
+        result => result,
+    }
+}
+
+/// Allow an attached reference AP control client action enough time to query
+/// `STA <mac>` and remove SPR DHCP/firewall state after a disconnect event.
+/// The VIF stays reserved throughout this grace period and until the kernel
+/// acknowledges its final DEL_INTERFACE.
+pub(super) const VLAN_EVENT_GRACE: Duration = Duration::from_secs(5);
+pub(super) const CLEANUP_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Debug)]
+pub(super) struct VlanAssignment {
+    pub(super) ifindex: u32,
+    pub(super) vlan_id: u32,
+    pub(super) ifname: String,
+    /// nl80211 indexes an MLO peer by its MLD MAC even though RustAP's frame
+    /// state remains keyed by the association-link MAC.
+    pub(super) sta_addr: [u8; 6],
+    /// True only while SET_STA_VLAN may have failed after a partial move. A
+    /// normally-bound peer is deleted solely through its AP_VLAN; sending a
+    /// redundant base-BSS DEL_STATION can be rejected by strict drivers.
+    pub(super) station_may_be_on_base: bool,
+    /// The SPR bridge/XDP helper completed its `add` action before the kernel
+    /// station was published. AP-STA-CONNECTED must not repeat that action.
+    pub(super) data_path_prepared: bool,
+    pub(super) retire_at: Option<Instant>,
+    pub(super) station_removed: bool,
+    pub(super) station_cleanup_id: Option<u64>,
+    pub(super) station_retry_at: Option<Instant>,
+    pub(super) interface_cleanup_id: Option<u64>,
+    pub(super) interface_retry_at: Option<Instant>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct BaseStationCleanup {
+    pub(super) kernel_sta: [u8; 6],
+    pub(super) cleanup_id: Option<u64>,
+    pub(super) retry_at: Instant,
+}
+
+/// Per-station-VIF bookkeeping. IDs and names follow reference AP's wildcard VLAN
+/// convention (`wlan3.#` -> `wlan3.4096`, `wlan3.4097`, ...).
+pub(super) struct VlanRegistry {
+    pub(super) enabled: bool,
+    pub(super) base_iface: String,
+    pub(super) map: std::collections::HashMap<[u8; 6], VlanAssignment>,
+    /// AP_VLAN ifindices accepted by the radio's event filter. Keeping this
+    /// reverse index avoids scanning every station VIF for every nl80211 event.
+    pub(super) ifindices: std::collections::HashSet<u32>,
+}
+
+impl VlanRegistry {
+    pub(super) fn allocate(&self) -> io::Result<(u32, String)> {
+        let vlan_id = first_free_per_sta_vlan_id(self.map.values().map(|v| v.vlan_id))
+            .ok_or_else(|| io::Error::other("no free per-station VIF id"))?;
+        let ifname = per_sta_vif_name(&self.base_iface, vlan_id).map_err(io::Error::other)?;
+        Ok((vlan_id, ifname))
+    }
+
+    pub(super) fn assignment_for(&self, mac: &[u8; 6]) -> Option<&VlanAssignment> {
+        self.map.get(mac).or_else(|| {
+            self.map
+                .values()
+                .find(|assignment| &assignment.sta_addr == mac)
+        })
+    }
+
+    pub(super) fn core_key_for(&self, mac: &[u8; 6]) -> Option<[u8; 6]> {
+        self.map.contains_key(mac).then_some(*mac).or_else(|| {
+            self.map.iter().find_map(|(core_sta, assignment)| {
+                (assignment.sta_addr == *mac).then_some(*core_sta)
+            })
+        })
+    }
+
+    pub(super) fn begin_retirement(&mut self, core_sta: &[u8; 6], delete_after: Instant) -> bool {
+        let Some(assignment) = self.map.get_mut(core_sta) else {
+            return false;
+        };
+        assignment.retire_at = Some(
+            assignment
+                .retire_at
+                .map(|existing| existing.min(delete_after))
+                .unwrap_or(delete_after),
+        );
+        assignment.station_retry_at.get_or_insert(Instant::now());
+        true
+    }
+
+    pub(super) fn insert(&mut self, sta: [u8; 6], assignment: VlanAssignment) {
+        let ifindex = assignment.ifindex;
+        if let Some(old) = self.map.insert(sta, assignment) {
+            self.ifindices.remove(&old.ifindex);
+        }
+        self.ifindices.insert(ifindex);
+    }
+
+    pub(super) fn remove(&mut self, sta: &[u8; 6]) -> Option<VlanAssignment> {
+        let assignment = self.map.remove(sta)?;
+        self.ifindices.remove(&assignment.ifindex);
+        Some(assignment)
+    }
+
+    /// Apply a generation-tagged DEL_INTERFACE completion. The allocation
+    /// becomes visible as free only in the successful matching branch.
+    pub(super) fn complete_interface_cleanup(
+        &mut self,
+        sta: &[u8; 6],
+        cleanup_id: u64,
+        success: bool,
+        now: Instant,
+    ) -> Option<VlanAssignment> {
+        let assignment = self.map.get_mut(sta)?;
+        if assignment.interface_cleanup_id != Some(cleanup_id) {
+            return None;
+        }
+        assignment.interface_cleanup_id = None;
+        if !success {
+            assignment.interface_retry_at = Some(now + CLEANUP_RETRY_DELAY);
+            return None;
+        }
+        self.remove(sta)
+    }
+}
+
+
 #[cfg(test)]
 mod station_vlan_tests {
     use super::*;
@@ -637,139 +772,5 @@ mod station_vlan_tests {
             .complete_interface_cleanup(&sta, 43, true, now)
             .is_some());
         assert_eq!(vlan.allocate().unwrap().0, PER_STA_VLAN_ID_START);
-    }
-}
-
-/// Delete a dynamically-created interface by ifindex. An already-absent
-/// interface is success so cleanup retries remain idempotent.
-pub(super) fn nl_del_iface(sock: &mut NetlinkSocket, family: u16, ifindex: u32) -> io::Result<()> {
-    let seq = sock.next_seq();
-    let m = GenlMessage::new(family, NL80211_CMD_DEL_INTERFACE, 0, seq)
-        .attr(Attr::u32(NL80211_ATTR_IFINDEX, ifindex));
-    match sock.request_ack(m) {
-        Err(error) if kernel_object_is_absent(&error) => Ok(()),
-        result => result,
-    }
-}
-
-/// Allow an attached reference AP control client action enough time to query
-/// `STA <mac>` and remove SPR DHCP/firewall state after a disconnect event.
-/// The VIF stays reserved throughout this grace period and until the kernel
-/// acknowledges its final DEL_INTERFACE.
-pub(super) const VLAN_EVENT_GRACE: Duration = Duration::from_secs(5);
-pub(super) const CLEANUP_RETRY_DELAY: Duration = Duration::from_millis(100);
-
-#[derive(Clone, Debug)]
-pub(super) struct VlanAssignment {
-    pub(super) ifindex: u32,
-    pub(super) vlan_id: u32,
-    pub(super) ifname: String,
-    /// nl80211 indexes an MLO peer by its MLD MAC even though RustAP's frame
-    /// state remains keyed by the association-link MAC.
-    pub(super) sta_addr: [u8; 6],
-    /// True only while SET_STA_VLAN may have failed after a partial move. A
-    /// normally-bound peer is deleted solely through its AP_VLAN; sending a
-    /// redundant base-BSS DEL_STATION can be rejected by strict drivers.
-    pub(super) station_may_be_on_base: bool,
-    /// The SPR bridge/XDP helper completed its `add` action before the kernel
-    /// station was published. AP-STA-CONNECTED must not repeat that action.
-    pub(super) data_path_prepared: bool,
-    pub(super) retire_at: Option<Instant>,
-    pub(super) station_removed: bool,
-    pub(super) station_cleanup_id: Option<u64>,
-    pub(super) station_retry_at: Option<Instant>,
-    pub(super) interface_cleanup_id: Option<u64>,
-    pub(super) interface_retry_at: Option<Instant>,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct BaseStationCleanup {
-    pub(super) kernel_sta: [u8; 6],
-    pub(super) cleanup_id: Option<u64>,
-    pub(super) retry_at: Instant,
-}
-
-/// Per-station-VIF bookkeeping. IDs and names follow reference AP's wildcard VLAN
-/// convention (`wlan3.#` -> `wlan3.4096`, `wlan3.4097`, ...).
-pub(super) struct VlanRegistry {
-    pub(super) enabled: bool,
-    pub(super) base_iface: String,
-    pub(super) map: std::collections::HashMap<[u8; 6], VlanAssignment>,
-    /// AP_VLAN ifindices accepted by the radio's event filter. Keeping this
-    /// reverse index avoids scanning every station VIF for every nl80211 event.
-    pub(super) ifindices: std::collections::HashSet<u32>,
-}
-
-impl VlanRegistry {
-    pub(super) fn allocate(&self) -> io::Result<(u32, String)> {
-        let vlan_id = first_free_per_sta_vlan_id(self.map.values().map(|v| v.vlan_id))
-            .ok_or_else(|| io::Error::other("no free per-station VIF id"))?;
-        let ifname = per_sta_vif_name(&self.base_iface, vlan_id).map_err(io::Error::other)?;
-        Ok((vlan_id, ifname))
-    }
-
-    pub(super) fn assignment_for(&self, mac: &[u8; 6]) -> Option<&VlanAssignment> {
-        self.map.get(mac).or_else(|| {
-            self.map
-                .values()
-                .find(|assignment| &assignment.sta_addr == mac)
-        })
-    }
-
-    pub(super) fn core_key_for(&self, mac: &[u8; 6]) -> Option<[u8; 6]> {
-        self.map.contains_key(mac).then_some(*mac).or_else(|| {
-            self.map.iter().find_map(|(core_sta, assignment)| {
-                (assignment.sta_addr == *mac).then_some(*core_sta)
-            })
-        })
-    }
-
-    pub(super) fn begin_retirement(&mut self, core_sta: &[u8; 6], delete_after: Instant) -> bool {
-        let Some(assignment) = self.map.get_mut(core_sta) else {
-            return false;
-        };
-        assignment.retire_at = Some(
-            assignment
-                .retire_at
-                .map(|existing| existing.min(delete_after))
-                .unwrap_or(delete_after),
-        );
-        assignment.station_retry_at.get_or_insert(Instant::now());
-        true
-    }
-
-    pub(super) fn insert(&mut self, sta: [u8; 6], assignment: VlanAssignment) {
-        let ifindex = assignment.ifindex;
-        if let Some(old) = self.map.insert(sta, assignment) {
-            self.ifindices.remove(&old.ifindex);
-        }
-        self.ifindices.insert(ifindex);
-    }
-
-    pub(super) fn remove(&mut self, sta: &[u8; 6]) -> Option<VlanAssignment> {
-        let assignment = self.map.remove(sta)?;
-        self.ifindices.remove(&assignment.ifindex);
-        Some(assignment)
-    }
-
-    /// Apply a generation-tagged DEL_INTERFACE completion. The allocation
-    /// becomes visible as free only in the successful matching branch.
-    pub(super) fn complete_interface_cleanup(
-        &mut self,
-        sta: &[u8; 6],
-        cleanup_id: u64,
-        success: bool,
-        now: Instant,
-    ) -> Option<VlanAssignment> {
-        let assignment = self.map.get_mut(sta)?;
-        if assignment.interface_cleanup_id != Some(cleanup_id) {
-            return None;
-        }
-        assignment.interface_cleanup_id = None;
-        if !success {
-            assignment.interface_retry_at = Some(now + CLEANUP_RETRY_DELAY);
-            return None;
-        }
-        self.remove(sta)
     }
 }

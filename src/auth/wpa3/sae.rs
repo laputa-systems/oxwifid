@@ -330,8 +330,10 @@ impl Sae {
                     return Err(SaeError::BadRejectedGroups);
                 }
                 if groups
-                    .chunks_exact(2)
-                    .any(|g| u16::from_le_bytes([g[0], g[1]]) == SAE_GROUP_19)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .any(|g| u16::from_le_bytes(*g) == SAE_GROUP_19)
                 {
                     // A peer cannot reject the group it selected for this
                     // commit.
@@ -364,8 +366,10 @@ impl Sae {
         self.peer_rejected_groups
             .as_deref()
             .unwrap_or_default()
-            .chunks_exact(2)
-            .map(|g| u16::from_le_bytes([g[0], g[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|g| u16::from_le_bytes(*g))
             .collect()
     }
 
