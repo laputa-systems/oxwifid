@@ -321,10 +321,8 @@ pub fn parse_rsn_pmkids(rsn_body: &[u8]) -> Option<Vec<[u8; 16]>> {
     let end = off.checked_add(pmkid_count.checked_mul(16)?)?;
     let bytes = rsn_body.get(off..end)?;
     let mut pmkids = Vec::with_capacity(pmkid_count);
-    for value in bytes.chunks_exact(16) {
-        let mut pmkid = [0u8; 16];
-        pmkid.copy_from_slice(value);
-        pmkids.push(pmkid);
+    for value in bytes.as_chunks::<16>().0 {
+        pmkids.push(*value);
     }
     Some(pmkids)
 }
