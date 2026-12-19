@@ -570,7 +570,6 @@ impl VlanRegistry {
     }
 }
 
-
 #[cfg(test)]
 mod station_vlan_tests {
     use super::*;
