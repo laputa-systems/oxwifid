@@ -25,7 +25,6 @@ pub fn parse_auth(body: &[u8]) -> Option<AuthBody<'_>> {
 
 /// Build an SAE Authentication frame (algorithm 3) carrying `payload` (a commit
 /// or confirm body).
-#[allow(clippy::too_many_arguments)]
 pub fn build_sae_auth(
     a1: &[u8; 6],
     a2: &[u8; 6],

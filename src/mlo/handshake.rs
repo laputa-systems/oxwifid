@@ -125,7 +125,6 @@ pub fn build_assoc_req_mld_single(
 /// MLD cached-PMKSA association request. Unlike the legacy PMKSA request, this
 /// retains the Basic Multi-Link element and partner-link profile so the AP can
 /// look up the cache entry by the stable non-AP MLD address.
-#[allow(clippy::too_many_arguments)]
 pub fn build_assoc_req_mld_pmkid_for_cipher(
     ap_bssid: &[u8; 6],
     sta_link0: &[u8; 6],
@@ -146,7 +145,6 @@ pub fn build_assoc_req_mld_pmkid_for_cipher(
 }
 
 /// Cached-PMKSA variant of [`build_assoc_req_mld_single`].
-#[allow(clippy::too_many_arguments)]
 pub fn build_assoc_req_mld_single_pmkid_for_cipher(
     ap_bssid: &[u8; 6],
     sta_link: &[u8; 6],
@@ -165,7 +163,6 @@ pub fn build_assoc_req_mld_single_pmkid_for_cipher(
     build_assoc_req_mld_single_with_rsn(ap_bssid, sta_link, mld_mac, ssid, sc, &rsn)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_assoc_req_mld_with_rsn(
     ap_bssid: &[u8; 6],
     sta_link0: &[u8; 6],

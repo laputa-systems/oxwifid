@@ -155,7 +155,6 @@ fn decrypt_data_payload(params: DataDecryptParams<'_>) -> Option<Vec<u8>> {
 /// `flags` selects direction (`FC_FROMDS|FC_PROTECTED` downlink, etc.). The
 /// inner payload is the bytes *after* the Ethernet header; `ethertype` is the
 /// SNAP code. Mirrors `encrypt_ccmp`.
-#[allow(clippy::too_many_arguments)]
 pub fn build_ccmp_data(
     a1: &[u8; 6],
     a2: &[u8; 6],
@@ -197,7 +196,6 @@ pub fn build_ccmp_data(
 /// CCMP nonce and AAD — and hence the AP's STA lookup — hinge on the **MLD
 /// addresses**, consistent with the PTK derivation (which also uses the MLD
 /// addresses). For a non-MLD association the two sets are identical.
-#[allow(clippy::too_many_arguments)]
 pub fn build_ccmp_data_sec(
     a1: &[u8; 6],
     a2: &[u8; 6],
@@ -234,7 +232,6 @@ pub fn build_ccmp_data_sec(
 }
 
 /// Build a CCMP/GCMP-protected data frame with explicit security addresses.
-#[allow(clippy::too_many_arguments)]
 pub fn build_protected_data_sec(
     data_cipher: DataCipher,
     a1: &[u8; 6],
@@ -382,7 +379,6 @@ pub fn decrypt_protected_data_sec(
 /// CCMP-encrypt a management frame body (no LLC/SNAP — management frames carry
 /// their fixed fields directly). Used to protect robust unicast management
 /// frames (Deauth/Disassoc/Action) under PMF.
-#[allow(clippy::too_many_arguments)]
 pub fn build_ccmp_mgmt(
     subtype: u8,
     a1: &[u8; 6],
@@ -400,7 +396,6 @@ pub fn build_ccmp_mgmt(
 /// Like [`build_ccmp_mgmt`], but allows 802.11be MLD security addresses to be
 /// supplied separately from the link-addressed MAC header. `extra_flags` is for
 /// DS bits such as STA->AP SA Query; the Protected bit is always set here.
-#[allow(clippy::too_many_arguments)]
 pub fn build_ccmp_mgmt_sec(
     subtype: u8,
     a1: &[u8; 6],
@@ -431,7 +426,6 @@ pub fn build_ccmp_mgmt_sec(
 }
 
 /// Build a robust unicast management frame using the negotiated pairwise suite.
-#[allow(clippy::too_many_arguments)]
 pub fn build_protected_mgmt_sec(
     data_cipher: DataCipher,
     subtype: u8,
@@ -553,7 +547,6 @@ pub fn build_protected_deauth_sec(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_protected_deauth_for_cipher_sec(
     cipher: DataCipher,
     bssid: &[u8; 6],

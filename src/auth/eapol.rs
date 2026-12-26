@@ -341,7 +341,6 @@ pub fn build_eapol_m3(params: EapolM3Params<'_>) -> Vec<u8> {
 }
 
 /// EAPOL message 3 with the negotiated pairwise temporal-key length.
-#[allow(clippy::too_many_arguments)]
 pub fn build_eapol_m3_for_key_length(
     bssid: &[u8; 6],
     sta: &[u8; 6],
@@ -380,7 +379,6 @@ pub fn build_eapol_m3_for_key_length(
 }
 
 /// EAPOL message 3 with explicit pairwise key length and group Key RSC.
-#[allow(clippy::too_many_arguments)]
 pub fn build_eapol_m3_for_key_length_with_rsc(
     bssid: &[u8; 6],
     sta: &[u8; 6],
@@ -463,7 +461,6 @@ pub fn build_eapol_m3_for_key_length_with_rsc(
 /// Kept as a convenience wrapper for tests and single-link MLD peers. Real
 /// multi-link associations use [`build_eapol_m3_mld_links`] so every negotiated
 /// link receives its MLO Link and group-key KDEs, matching reference AP.
-#[allow(clippy::too_many_arguments)]
 pub fn build_eapol_m3_mld(
     bssid: &[u8; 6],
     sta: &[u8; 6],
@@ -507,7 +504,6 @@ pub fn build_eapol_m3_mld(
 /// MLO GTK/IGTK/BIGTK KDEs for every such link. Supplying only the association
 /// link leaves partner links without their group-key context and can keep an
 /// EMLSR client pinned to that association link.
-#[allow(clippy::too_many_arguments)]
 pub fn build_eapol_m3_mld_links(
     bssid: &[u8; 6],
     sta: &[u8; 6],
@@ -546,7 +542,6 @@ pub fn build_eapol_m3_mld_links(
 }
 
 /// MLD EAPOL message 3 with an explicit group Key RSC/per-link GTK PN.
-#[allow(clippy::too_many_arguments)]
 pub fn build_eapol_m3_mld_links_with_rsc(
     bssid: &[u8; 6],
     sta: &[u8; 6],

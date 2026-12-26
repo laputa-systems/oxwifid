@@ -231,7 +231,6 @@ fn supported_operating_classes_6ghz(channel: u8, width: u16) -> Vec<u8> {
 /// Beacon/probe/assoc IE block for a 6 GHz channel. 6 GHz has no legacy
 /// DSSS/HT/VHT elements: HE is mandatory, and EHT is added when `phy` selects
 /// 802.11be. Channel width does not determine the PHY generation.
-#[allow(clippy::too_many_arguments)]
 pub fn make_beacon_ies_6ghz(
     ssid: &[u8],
     channel: u8,
@@ -314,7 +313,6 @@ fn rrm_enabled_capabilities() -> Vec<u8> {
 ///   * 2.4 GHz: DSSS/CCK + OFDM rates, a DS Parameter Set, and an Extended
 ///     Supported Rates element.
 ///   * 5 GHz: OFDM-only rates and no DSSS Parameter Set (DSSS is 2.4 GHz only).
-#[allow(clippy::too_many_arguments)]
 pub fn make_beacon_ies(
     ssid: &[u8],
     channel: u8,

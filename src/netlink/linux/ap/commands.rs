@@ -516,7 +516,6 @@ pub(super) fn associated_station_flags(capability: u16, wme: bool, mfp: bool) ->
     flags
 }
 
-#[allow(clippy::too_many_arguments)]
 fn nl_publish_associated_station(
     sock: &mut NetlinkSocket,
     family: u16,
@@ -637,7 +636,6 @@ fn nl_publish_associated_station(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn nl_add_associated_station(
     sock: &mut NetlinkSocket,
     family: u16,
@@ -671,7 +669,6 @@ pub(super) fn nl_add_associated_station(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn nl_set_station_assoc(
     sock: &mut NetlinkSocket,
     family: u16,
@@ -709,7 +706,6 @@ pub(super) fn nl_set_station_assoc(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn nl_add_link_station(
     sock: &mut NetlinkSocket,
     family: u16,
@@ -1224,7 +1220,6 @@ pub(super) fn radar_detect_message(
 /// Run the Channel Availability Check on a DFS channel: ask the kernel to start
 /// radar detection, then block until it reports CAC finished (channel clear) —
 /// the kernel won't let us `START_AP` on a radar channel before this. ~60 s.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn do_cac(
     sock: &mut NetlinkSocket,
     family: u16,

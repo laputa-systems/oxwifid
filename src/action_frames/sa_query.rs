@@ -5,7 +5,6 @@ pub const SA_QUERY_REQUEST: u8 = 0;
 pub const SA_QUERY_RESPONSE: u8 = 1;
 
 /// Build a CCMP-protected SA Query request or response.
-#[allow(clippy::too_many_arguments)]
 pub fn build_protected_sa_query(
     bssid: &[u8; 6],
     peer: &[u8; 6],
@@ -30,7 +29,6 @@ pub fn build_protected_sa_query(
 }
 
 /// Build a protected SA Query with optional MLO security addresses.
-#[allow(clippy::too_many_arguments)]
 pub fn build_protected_sa_query_sec(
     bssid: &[u8; 6],
     peer: &[u8; 6],
@@ -56,7 +54,6 @@ pub fn build_protected_sa_query_sec(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_protected_sa_query_for_cipher_sec(
     cipher: crate::frames::DataCipher,
     bssid: &[u8; 6],

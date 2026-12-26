@@ -38,7 +38,6 @@ pub fn build_group_key_msg1(params: GroupKeyMsg1Params<'_>) -> Vec<u8> {
 }
 
 /// Group Key Handshake message 1 with an explicit authenticated Key RSC.
-#[allow(clippy::too_many_arguments)]
 pub fn build_group_key_msg1_with_rsc(
     bssid: &[u8; 6],
     sta: &[u8; 6],
@@ -84,7 +83,6 @@ pub fn build_group_key_msg1_with_rsc(
 /// Group Key Handshake message 1 for an MLD station. The reference AP uses the MLO
 /// group-key KDEs for every negotiated link during a rekey; legacy GTK/IGTK
 /// KDEs are not valid substitutes for an MLD peer.
-#[allow(clippy::too_many_arguments)]
 pub fn build_group_key_msg1_mld(
     bssid: &[u8; 6],
     sta: &[u8; 6],
@@ -105,7 +103,6 @@ pub fn build_group_key_msg1_mld(
 }
 
 /// MLD Group Key message 1 with explicit Key RSC/per-link GTK PN.
-#[allow(clippy::too_many_arguments)]
 pub fn build_group_key_msg1_mld_with_rsc(
     bssid: &[u8; 6],
     sta: &[u8; 6],

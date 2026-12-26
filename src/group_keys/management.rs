@@ -98,7 +98,6 @@ fn bip_aad(fc0: u8, fc1: u8, a1: &[u8; 6], a2: &[u8; 6], a3: &[u8; 6]) -> Vec<u8
 }
 
 /// Append a BIP-CMAC-128 Management MIC Element to a group management body.
-#[allow(clippy::too_many_arguments)]
 pub fn bip_protect(
     igtk: &[u8; 16],
     key_id: u16,
@@ -125,7 +124,6 @@ pub fn bip_protect(
 }
 
 /// Verify a trailing BIP-CMAC-128 Management MIC Element.
-#[allow(clippy::too_many_arguments)]
 pub fn bip_verify(
     igtk: &[u8; 16],
     fc0: u8,

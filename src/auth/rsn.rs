@@ -369,7 +369,6 @@ pub fn rsn_has_mfpc(rsn_body: &[u8]) -> bool {
 
 /// EAPOL message 2 (STA -> AP): carries the SNONCE and the supplicant RSN, MIC'd
 /// with the freshly derived KCK.
-#[allow(clippy::too_many_arguments)]
 pub fn oci_kde(op_class: u8, channel: u8) -> Vec<u8> {
     vec![0xDD, 4 + 3, 0x00, 0x0f, 0xac, 0x0d, op_class, channel, 0x00]
 }

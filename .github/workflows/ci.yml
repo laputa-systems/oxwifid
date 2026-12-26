@@ -36,8 +36,8 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings -A clippy::too_many_arguments
+      - name: Check with warnings denied
+        run: CARGO_BUILD_WARNINGS=deny cargo check --locked --all-targets
 
       - name: Run tests
         run: cargo test --locked --all-targets

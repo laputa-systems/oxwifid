@@ -268,7 +268,6 @@ fn per_sta_profile_inner(
 /// element. This is the link's fixed Capability Info followed by the same
 /// response IEs a client would learn from that link directly, without nesting
 /// another Multi-Link element.
-#[allow(clippy::too_many_arguments)]
 pub fn ap_mld_profile_inner(
     ssid: &[u8],
     channel: u8,
@@ -376,7 +375,6 @@ pub fn non_inheritance_element(reporting: (&[u8], &[u8]), reported: (&[u8], &[u8
 /// a Status Code immediately after Capability Information. A zero status tells
 /// the non-AP MLD that this requested partner link was accepted. Omitting these
 /// two octets makes the first IE header look like a non-zero rejection status.
-#[allow(clippy::too_many_arguments)]
 pub fn ap_mld_assoc_profile_inner(
     ssid: &[u8],
     channel: u8,

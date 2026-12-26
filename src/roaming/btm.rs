@@ -34,7 +34,6 @@ pub fn parse_btm_response(body: &[u8]) -> Option<(u8, u8)> {
 }
 
 /// Build a CCMP-protected BSS Transition Management Request.
-#[allow(clippy::too_many_arguments)]
 pub fn build_protected_btm_request(
     bssid: &[u8; 6],
     sta: &[u8; 6],
@@ -59,7 +58,6 @@ pub fn build_protected_btm_request(
 }
 
 /// Build a protected BTM Request with optional MLO security addresses.
-#[allow(clippy::too_many_arguments)]
 pub fn build_protected_btm_request_sec(
     bssid: &[u8; 6],
     sta: &[u8; 6],
@@ -85,7 +83,6 @@ pub fn build_protected_btm_request_sec(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_protected_btm_request_for_cipher_sec(
     cipher: crate::frames::DataCipher,
     bssid: &[u8; 6],

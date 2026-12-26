@@ -87,7 +87,6 @@ pub(crate) fn llc_snap(ethertype: u16) -> [u8; 8] {
 // Management frames
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_beacon(
     bssid: &[u8; 6],
     ssid: &[u8],
@@ -123,7 +122,6 @@ pub fn build_beacon(
 /// Build a 6 GHz HE/EHT beacon. 6 GHz mandates WPA3, so `tail_ies` is the
 /// SAE/OWE RSN(+RSNXE). The capability field omits the "Privacy" short-slot
 /// bits that are 2.4/5 GHz specific.
-#[allow(clippy::too_many_arguments)]
 pub fn build_beacon_6ghz(
     bssid: &[u8; 6],
     ssid: &[u8],
@@ -156,7 +154,6 @@ pub fn build_beacon_6ghz(
     v
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_probe_resp(
     bssid: &[u8; 6],
     dst: &[u8; 6],
@@ -202,7 +199,6 @@ pub fn build_auth_reject(bssid: &[u8; 6], dst: &[u8; 6], sc: u16, status: u16) -
     v
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_assoc_resp(
     bssid: &[u8; 6],
     dst: &[u8; 6],
@@ -246,7 +242,6 @@ pub fn build_assoc_resp(
 /// IE block for a probe/association response: the band-correct beacon IEs (the
 /// HE-only 6 GHz set when `band6`, otherwise the 2.4/5 GHz HT/VHT set). A 6 GHz
 /// channel number (e.g. 37) also exists at 5 GHz, so we must not pick by channel.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn resp_ies(
     ssid: &[u8],
     channel: u8,

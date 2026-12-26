@@ -16,7 +16,6 @@ pub fn neighbor_report_element(bssid: &[u8; 6], operating_class: u8, channel: u8
 }
 
 /// Build a CCMP-protected Neighbor Report Response.
-#[allow(clippy::too_many_arguments)]
 pub fn build_protected_neighbor_report(
     bssid: &[u8; 6],
     sta: &[u8; 6],
@@ -30,7 +29,6 @@ pub fn build_protected_neighbor_report(
 }
 
 /// Build a protected Neighbor Report Response with optional MLO security addresses.
-#[allow(clippy::too_many_arguments)]
 pub fn build_protected_neighbor_report_sec(
     bssid: &[u8; 6],
     sta: &[u8; 6],
@@ -54,7 +52,6 @@ pub fn build_protected_neighbor_report_sec(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_protected_neighbor_report_for_cipher_sec(
     cipher: crate::frames::DataCipher,
     bssid: &[u8; 6],
@@ -120,7 +117,6 @@ pub fn short_ssid(ssid: &[u8]) -> u32 {
 /// neighbor data followed by MLD ID, Link ID and the full BSS Parameters Change
 /// Count. `mld_id` is zero for matching a transmitted BSSID profile (the normal
 /// non-MBSSID case).
-#[allow(clippy::too_many_arguments)]
 pub fn mld_reduced_neighbor_report(
     neighbor_bssid: &[u8; 6],
     ssid: &[u8],
@@ -144,7 +140,6 @@ pub fn mld_reduced_neighbor_report(
 
 /// MLD Reduced Neighbor Report with the Link Disabled bit available for an
 /// affiliated link excluded by the currently advertised TID-to-link mapping.
-#[allow(clippy::too_many_arguments)]
 pub fn mld_reduced_neighbor_report_with_disabled(
     neighbor_bssid: &[u8; 6],
     ssid: &[u8],
