@@ -32,6 +32,14 @@ jobs:
         run: |
           rustc --version --verbose
           cargo --version --verbose
+      - uses: laputa-systems/buildlib/setup@v0.17.0
+        with:
+          tools: kache
+          lock: .github/tools.lock.json
+      - id: kache
+        uses: laputa-systems/buildlib/kache-restore@v0.17.0
+        with:
+          target: native
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -41,3 +49,8 @@ jobs:
 
       - name: Run tests
         run: cargo test --locked --all-targets
+      - uses: laputa-systems/buildlib/kache-save@v0.17.0
+        if: github.ref == 'refs/heads/main'
+        with:
+          key: ${{ steps.kache.outputs.key }}
+          cache-hit: ${{ steps.kache.outputs.cache-hit }}
