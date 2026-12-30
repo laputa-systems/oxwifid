@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    paths-ignore: [work/**, .github/workflows/fleet-policy.yml]
 
 permissions:
   contents: read
